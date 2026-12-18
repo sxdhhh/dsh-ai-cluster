@@ -119,3 +119,11 @@ PowerShell 参数：`-Model <id>`、`-Threads 32`、`-MinSpeedMBps 1.0`、`-Prox
 - `cluster.json`（含预授权 Key）与 `models/`、`plans/` 已 `.gitignore`，Release 不含任何真实凭据。
 - 预授权 Key 可复用但应设短有效期、使用后撤销；Tailscale 标签 ACL 限制 tag:gpu 只访问所需端口。
 - Release 仅提供脚本与清单，模型权重通过官方/镜像 HTTPS 下载并 SHA-256 校验，不内嵌第三方闭源运行时。
+
+
+## 9. 反向 Agent 隧道（v1.1.0，不走 Tailscale 官方/Headscale）
+
+- 网关新增 `/agent/poll` / `/agent/result` 出站长轮询隧道；其它 Windows 机子只主动拨中心，不需要公网 IP。
+- 中心 `config.json.cluster.agentToken` 为共享密钥（至少16位）。
+- 每台 3060：复制 `worker-config.example.json` 为 `worker-config.json` 填 agentToken/nodeName/model，双击 `worker-oneclick.bat`：自动装 Node/Ollama、32线程下载导入模型、注册登录自启 Agent 守护。运行后无需手工维护。
+- 实测：本机 mock Ollama + worker-agent 反向收到 8 个并发 chat 请求并原路返回；中心 admin 面板可见 agent 节点与模型。真实 6 台 3060 仍需各自执行一次该 BAT（需要配置里的 token）。
