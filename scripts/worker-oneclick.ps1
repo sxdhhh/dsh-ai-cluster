@@ -59,7 +59,7 @@ if ($needSave -or -not (Test-Path -LiteralPath $ConfigFile)) {
   } catch { }
   Write-Host "已保存节点配置：$ConfigFile（含 agentToken，仅本机管理员可读）" -ForegroundColor Green
 }
-if ($cfg.model -match 'image') { throw '反向 Agent 当前承载 Ollama LLM（qwen3.5-9b-heretic / qwen3-vl-8b-abliterated）；生图模型由本机 dsh-public 生图栈负责。' }
+$isImage = [bool]($cfg.model -match '^qwen-image-')
 function Say([string]$m) { Write-Host "[$(Get-Date -Format HH:mm:ss)] $m" -ForegroundColor Cyan }
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { throw '请用管理员运行 worker-oneclick.bat' }
@@ -74,12 +74,13 @@ if (-not (Find-Node)) {
   & winget.exe install --id OpenJS.NodeJS.LTS -e --silent --accept-source-agreements --accept-package-agreements
 }
 $node = Find-Node; if (-not $node) { throw 'Node.js 安装后仍找不到 node.exe' }
-if (-not (Find-Ollama)) {
+if (-not $isImage -and -not (Find-Ollama)) {
   Say '安装官方 Ollama（静默）...'
   & winget.exe install --id Ollama.Ollama -e --silent --accept-source-agreements --accept-package-agreements
   Start-Sleep 3
 }
-$ollama = Find-Ollama; if (-not $ollama) { throw 'Ollama 安装后仍找不到 ollama.exe' }
+$ollama = if ($isImage) { $null } else { Find-Ollama }
+if (-not $isImage -and -not $ollama) { throw 'Ollama 安装后仍找不到 ollama.exe' }
 $out = [string]$cfg.outputDir; if (-not $out) { $out = 'C:\dsh-cluster' }
 $models = [string]$cfg.ollamaModels; if (-not $models) { $models = Join-Path $out 'ollama-models' }
 New-Item -ItemType Directory -Force -Path $models | Out-Null
@@ -94,6 +95,23 @@ if (-not (Test-Path -LiteralPath $main) -or (Get-Item -LiteralPath $main).Length
   if ($LASTEXITCODE -ne 0) { throw "模型下载失败，退出码 $LASTEXITCODE" }
 }
 
+if ($isImage) {
+  # 生图模型节点：下载 stable-diffusion.cpp CUDA12 运行时（原生 Windows，无需 Ollama）
+  $bin = Join-Path $out 'bin'
+  if (-not (Test-Path (Join-Path $bin 'sd-cli.exe'))) {
+    New-Item -ItemType Directory -Force -Path $bin | Out-Null
+    $tag = 'master-1236-da52b0f'
+    foreach ($asset in @(@{n='sd.zip';u="https://github.com/leejet/stable-diffusion.cpp/releases/download/$tag/sd-master-da52b0f-bin-win-cuda12-x64.zip"}, @{n='cudart.zip';u="https://github.com/leejet/stable-diffusion.cpp/releases/download/$tag/cudart-sd-bin-win-cu12-x64.zip"})) {
+      $arc = Join-Path $env:TEMP $asset.n
+      Say "下载生图运行时 $($asset.n)..."
+      & curl.exe -fsSL --retry 3 -m 900 -o $arc $asset.u
+      if ($LASTEXITCODE -ne 0) { throw "生图运行时下载失败：$($asset.u)" }
+      if (Test-Path (Join-Path $env:SystemRoot 'System32\tar.exe')) { & (Join-Path $env:SystemRoot 'System32\tar.exe') -xf $arc -C $bin } else { Expand-Archive -LiteralPath $arc -DestinationPath $bin -Force }
+      Remove-Item $arc -Force -ErrorAction SilentlyContinue
+    }
+  }
+  $env:IMAGE_MODEL = [string]$cfg.model; $env:IMAGE_DIR = $out
+} else {
 # 启动本机 Ollama（仅回环）并导入 GGUF
 $env:OLLAMA_MODELS = $models
 $env:OLLAMA_HOST = '127.0.0.1:11434'
@@ -113,13 +131,15 @@ $lines += @('PARAMETER num_ctx 32768', 'PARAMETER num_thread 32', 'PARAMETER tem
 Say "导入 Ollama 模型标签 $($cfg.model)..."
 & $ollama create $cfg.model -f $mf
 Remove-Item $mf -Force -ErrorAction SilentlyContinue
+}
 
 $agentScript = Join-Path $Root 'worker-agent.mjs'
 $state = Join-Path $out 'run'; New-Item -ItemType Directory -Force -Path $state | Out-Null
 $env:CENTER_URL = [string]$cfg.centerUrl; $env:AGENT_TOKEN = [string]$cfg.agentToken; $env:NODE_NAME = [string]$cfg.nodeName; $env:OLLAMA_URL = 'http://127.0.0.1:11434'
 $env:AGENT_NODE = $node; $env:AGENT_SCRIPT = $agentScript
 $taskName = 'dsh-worker-agent'
-$cmd = "`$env:CENTER_URL='" + $env:CENTER_URL + "';`$env:AGENT_TOKEN='" + $env:AGENT_TOKEN + "';`$env:NODE_NAME='" + $env:NODE_NAME + "';`$env:OLLAMA_URL='http://127.0.0.1:11434';while(`$true){ & '" + $node + "' '" + $agentScript + "'; Start-Sleep -Seconds 3 }"
+$imgArgs = if ($isImage) { " --image-model='" + $cfg.model + "' --image-dir='" + $out + "'" } else { '' }
+$cmd = "`$env:CENTER_URL='" + $env:CENTER_URL + "';`$env:AGENT_TOKEN='" + $env:AGENT_TOKEN + "';`$env:NODE_NAME='" + $env:NODE_NAME + "';`$env:OLLAMA_URL='http://127.0.0.1:11434';while(`$true){ & '" + $node + "' '" + $agentScript + "'" + $imgArgs + "; Start-Sleep -Seconds 3 }"
 $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand $encoded" -WorkingDirectory $Root
 $triggers = @((New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"), (New-ScheduledTaskTrigger -AtStartup))
@@ -127,5 +147,5 @@ $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" 
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $triggers -Principal $principal -Settings $settings -Force | Out-Null
 Start-ScheduledTask -TaskName $taskName
-Say "完成：Ollama 已导入 $($cfg.model)，Agent [$($cfg.nodeName)] 正在主动连接 $($cfg.centerUrl)（断开自动重连，登录自启）。"
+Say "完成：$($cfg.model) 已部署，Agent [$($cfg.nodeName)] 正在主动连接 $($cfg.centerUrl)（断开自动重连，开机自启）。"
 Say '网关管理员面板 /panel/nodes 会自动出现这台机子；无需在网关配置任何入站地址。'
