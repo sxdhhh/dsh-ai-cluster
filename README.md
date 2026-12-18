@@ -150,3 +150,12 @@ PowerShell 参数：`-Model <id>`、`-Threads 32`、`-MinSpeedMBps 1.0`、`-Prox
 - worker-agent 支持 IMAGE_MODEL/IMAGE_DIR，图片结果 base64 经同一加密 UDP 分片通道回传网关保存为签名 PNG URL；本地 sd-cli 仍作无节点备份。
 - 实测：本机 worker-agent 用 C:\\llm\\img 作为远端节点，512 与 256 生图 HTTP 200；稳态日志 UDP job ... /v1/images/generations，访问日志 image-agent gpu-3060-img 256x256 ... 6.2s，未走 CF。
 - 一键自动安装 sd 运行时/导入仅在脚本语法和现有模型路径联调，真实 3060 新机未跑。
+
+
+### v1.3.0 预热常驻与显存加速
+
+- 中心生图改为常驻 sd-server（dsh-image-server 任务，SYSTEM 开机自启）：--eager-load --max-vram 7 --weight-residency-ttl -1 --attn-type diffusion=flash -t 32，启动后立即 256 预热，DiT/VAE 权重常驻专用显存；sd-cli 仅作故障回退。
+- 图片 worker：worker-agent --image-model 会用同一套常驻 sd-server（RTX3060 12G --max-vram 10），启动即预热，/sdapi/v1/txt2img 出图经加密 UDP 原路返回；sd-cli 仅回退。
+- LLM worker：新 worker-supervisor.ps1 开机/崩溃重启守护；Ollama KEEP_ALIVE=-1、FLASH_ATTENTION=1、NUM_PARALLEL=4、KV_CACHE_TYPE=q8_0、num_batch512；启动即发 1 token 预热，keep_alive=-1 常驻显存，避免首 token 冷启动。
+- 本机 RTX4060 8G 实测（独占在线队列）：256 热图约 1.29s，512 约 6.28s，768 约 13.11s，1024 约 24.46s；取样完成 sample 1.09s(256)，GPU 采样时利用率 95–99%，空闲显存驻留约 5.7–6.4GB。8G 总显存放不下 9.47GB 全部权重，max-vram7 保留约 1.5GB 余量；12G worker 预算更大且自动适配。
+- worker-supervisor.ps1 与 Ollama 预热流程做了语法/接口实现；真实 3060 机的 Ollama 预热耗时尚未实机测量。
