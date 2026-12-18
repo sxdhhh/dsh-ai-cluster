@@ -2,15 +2,64 @@
 # Windows RTX3060 worker 一键部署：自动装 Ollama/Node、32线程下载并导入模型、注册开机守护 Agent。
 # 用法：把 worker-config.example.json 复制为 worker-config.json 填 agentToken/nodeName/model，双击 worker-oneclick.bat。
 [CmdletBinding()]
-param([string]$ConfigFile = '')
+param(
+  [string]$ConfigFile = '',
+  [string]$AgentToken = '',
+  [string]$NodeName = '',
+  [string]$Model = '',
+  [string]$CenterUrl = ''
+)
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 if (-not $ConfigFile) { $ConfigFile = Join-Path $Root 'worker-config.json' }
-if (-not (Test-Path -LiteralPath $ConfigFile)) { throw "缺少 $ConfigFile；先复制 worker-config.example.json 填写 agentToken、nodeName、model" }
-$cfg = [IO.File]::ReadAllText($ConfigFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
-if (-not $cfg.agentToken -or $cfg.agentToken -match '^<') { throw 'worker-config.json 的 agentToken 为空或仍是占位符' }
+$cfg = $null
+if (Test-Path -LiteralPath $ConfigFile) {
+  try { $cfg = [IO.File]::ReadAllText($ConfigFile, [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { $cfg = $null }
+}
+# 命令行 / 环境变量优先于 JSON；缺少配置文件时无需手工复制，直接交互初始化或由参数一次性生成。
+if (-not $AgentToken) { $AgentToken = [string]$env:DSH_AGENT_TOKEN }
+if (-not $NodeName) { $NodeName = [string]$env:DSH_NODE_NAME }
+if (-not $Model) { $Model = [string]$env:DSH_MODEL }
+if (-not $CenterUrl) { $CenterUrl = [string]$env:DSH_CENTER_URL }
+$needSave = $false
+if (-not $cfg) {
+  $cfg = [pscustomobject]@{
+    centerUrl = 'https://ssh.sxdshh.kdns.fr'
+    agentToken = ''
+    nodeName = $env:COMPUTERNAME
+    model = 'qwen3.5-9b-heretic'
+    ollamaModels = 'C:\dsh-cluster\ollama-models'
+    outputDir = 'C:\dsh-cluster'
+  }
+  $needSave = $true
+}
+if ($CenterUrl) { $cfg.centerUrl = $CenterUrl }
+if ($AgentToken) { $cfg.agentToken = $AgentToken }
+if ($NodeName) { $cfg.nodeName = $NodeName }
+if ($Model) { $cfg.model = $Model }
+if (-not $cfg.agentToken -or $cfg.agentToken -match '^<' -or $cfg.agentToken -match '^\s*$') {
+  Write-Host ''
+  Write-Host '=== 首次运行：初始化 Worker（只填一次，保存到 worker-config.json）===' -ForegroundColor Cyan
+  Write-Host 'agentToken 在中心机器 C:\dsh-public\config.json 的 cluster.agentToken（不要外泄）。' -ForegroundColor Yellow
+  $a = Read-Host '请粘贴 agentToken（也可回车后改用环境变量 DSH_AGENT_TOKEN）'
+  if (-not $a) { throw '缺少 agentToken。双击后按提示粘贴一次，或运行：worker-oneclick.bat -AgentToken "xxx" -NodeName "gpu-3060-01" -Model "qwen3.5-9b-heretic"' }
+  $cfg.agentToken = $a.Trim()
+  $needSave = $true
+}
+if (-not $cfg.nodeName -or $cfg.nodeName -eq $env:COMPUTERNAME -and -not (Test-Path -LiteralPath $ConfigFile)) {
+  $n = Read-Host ("节点名（如 gpu-3060-01）[{0}]" -f $cfg.nodeName)
+  if ($n) { $cfg.nodeName = $n.Trim() }
+}
+if (-not $cfg.model) { $cfg.model = 'qwen3.5-9b-heretic' }
+if ($needSave -or -not (Test-Path -LiteralPath $ConfigFile)) {
+  [IO.File]::WriteAllText($ConfigFile, ($cfg | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false)))
+  try {
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    & icacls.exe $ConfigFile /inheritance:r /grant:r "*${sid}:F" '*S-1-5-18:F' '*S-1-5-32-544:F' /Q | Out-Null
+  } catch { }
+  Write-Host "已保存节点配置：$ConfigFile（含 agentToken，仅本机管理员可读）" -ForegroundColor Green
+}
 if ($cfg.model -match 'image') { throw '反向 Agent 当前承载 Ollama LLM（qwen3.5-9b-heretic / qwen3-vl-8b-abliterated）；生图模型由本机 dsh-public 生图栈负责。' }
-$id = Split-Path -Parent $MyInvocation.MyCommand.Path
 function Say([string]$m) { Write-Host "[$(Get-Date -Format HH:mm:ss)] $m" -ForegroundColor Cyan }
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { throw '请用管理员运行 worker-oneclick.bat' }
