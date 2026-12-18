@@ -133,3 +133,12 @@ PowerShell 参数：`-Model <id>`、`-Threads 32`、`-MinSpeedMBps 1.0`、`-Prox
 
 - 不再要求手动复制/编辑 `worker-config.json`：首次双击 `worker-oneclick.bat` 会交互提示粘贴一次 `agentToken` 和节点名并保存；也可命令行传 `-AgentToken ... -NodeName gpu-3060-01 -Model qwen3.5-9b-heretic`，或设环境变量 `DSH_AGENT_TOKEN`。
 - 注意正确文件名是 `worker-config.example.json`（只是示例），不要把它当正式配置；正式配置由脚本自动生成 `worker-config.json`。
+
+
+### v1.2.0 最终形态
+
+- worker 零配置：管理员在 /panel/nodes 选模型下载专属 BAT，双击即自动部署；模型每人可选不同，每台仅一个 Ollama 模型。
+- 数据面：worker 先经 CF HTTPS 长轮询注册；下发网关 UDP 候选+nonce，worker 主动 HELLO 打洞；网关从真实来源固定直连地址。推理请求优先走 AES-256-GCM 加密 UDP 分片/ACK/重传，不再经过 CF；UDP 失败自动回退 CF 长轮询。
+- 开机自启：worker 计划任务 AtLogOn+AtStartup；中心 dsh-public、mgcloud 均已 Running。
+- 实测：本机 mock Ollama + worker-agent 主动打洞成功，网关日志 agent udp direct，worker 日志 UDP job，chat HTTP 200 121ms，未走 CF。
+- 仍为原生 Windows 数据并行 Ollama 副本，不是 vLLM/NCCL 模型切分。
