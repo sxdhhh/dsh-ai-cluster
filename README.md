@@ -127,3 +127,9 @@ PowerShell 参数：`-Model <id>`、`-Threads 32`、`-MinSpeedMBps 1.0`、`-Prox
 - 中心 `config.json.cluster.agentToken` 为共享密钥（至少16位）。
 - 每台 3060：复制 `worker-config.example.json` 为 `worker-config.json` 填 agentToken/nodeName/model，双击 `worker-oneclick.bat`：自动装 Node/Ollama、32线程下载导入模型、注册登录自启 Agent 守护。运行后无需手工维护。
 - 实测：本机 mock Ollama + worker-agent 反向收到 8 个并发 chat 请求并原路返回；中心 admin 面板可见 agent 节点与模型。真实 6 台 3060 仍需各自执行一次该 BAT（需要配置里的 token）。
+
+
+### v1.1.1 修正
+
+- 不再要求手动复制/编辑 `worker-config.json`：首次双击 `worker-oneclick.bat` 会交互提示粘贴一次 `agentToken` 和节点名并保存；也可命令行传 `-AgentToken ... -NodeName gpu-3060-01 -Model qwen3.5-9b-heretic`，或设环境变量 `DSH_AGENT_TOKEN`。
+- 注意正确文件名是 `worker-config.example.json`（只是示例），不要把它当正式配置；正式配置由脚本自动生成 `worker-config.json`。
