@@ -23,6 +23,8 @@ const OLLAMA = arg('ollama', process.env.OLLAMA_URL || 'http://127.0.0.1:11434')
 const FORCE_MODELS = arg('models', process.env.MODELS || '').split(',').map((s) => s.trim()).filter(Boolean);
 const IMAGE_MODEL = arg('image-model', process.env.IMAGE_MODEL || '');
 const IMAGE_DIR = arg('image-dir', process.env.IMAGE_DIR || 'C:\\dsh-cluster');
+const IMAGE_SERVER = arg('image-server', process.env.IMAGE_SERVER_URL || 'http://127.0.0.1:17860').replace(/\/+$/, '');
+let imageServerChild = null;
 if (!TOKEN) { console.error('missing agent token'); process.exit(2); }
 const auth = { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -46,11 +48,49 @@ async function syncModels() {
   } catch (e) { log('sync Ollama models failed:', e.message); models = []; return false; }
 }
 const IMG_SIGMAS = '1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568,0.0';
+async function imageServerReady(timeoutMs = 1500) {
+  try { const r = await fetch(`${IMAGE_SERVER}/sdapi/v1/options`, { signal: AbortSignal.timeout(timeoutMs) }); return r.ok; } catch { return false; }
+}
+async function ensureImageServer() {
+  if (!IMAGE_MODEL || await imageServerReady()) return true;
+  const inRoot = path.join(IMAGE_DIR, 'bin', 'sd-server.exe');
+  const nestedBin = path.join(IMAGE_DIR, 'models', IMAGE_MODEL, '..', '..', 'bin', 'sd-server.exe');
+  const bin = fs.existsSync(inRoot) ? inRoot : nestedBin;
+  if (!fs.existsSync(bin)) { log('warm image server unavailable (sd-server.exe missing)'); return false; }
+  const nested = path.join(IMAGE_DIR, 'models', IMAGE_MODEL);
+  const root = fs.existsSync(path.join(nested, 'dit-q4.gguf')) ? nested : IMAGE_DIR;
+  const u = new URL(IMAGE_SERVER); const port = String(u.port || (u.protocol === 'https:' ? 443 : 80));
+  const maxVram = arg('image-max-vram', process.env.IMAGE_MAX_VRAM || '10');
+  // 不卸载到 CPU：让 DiT/VAE 权重常驻专用显存；RTX3060 12G 留约 2G 给系统，4060 8G 由本机服务用 max-vram 7。
+  const args = ['--diffusion-model', path.join(root, 'dit-q4.gguf'), '--llm', path.join(root, 'encoder-q4.gguf'), '--vae', path.join(root, 'vae.safetensors'),
+    '--listen-ip', '127.0.0.1', '--listen-port', port, '--eager-load', '--max-vram', maxVram, '--weight-residency-ttl', '-1', '--attn-type', 'diffusion=flash', '-t', '32'];
+  log('starting persistent sd-server + eager-load ...');
+  imageServerChild = spawn(bin, args, { cwd: path.dirname(bin), windowsHide: true, stdio: 'ignore' });
+  imageServerChild.on('exit', (code) => { log('sd-server exited', code); imageServerChild = null; });
+  const deadline = Date.now() + 90000;
+  while (Date.now() < deadline) { if (await imageServerReady(1000)) break; await sleep(300); }
+  if (!await imageServerReady(3000)) { log('sd-server not ready in time'); return false; }
+  const t0 = Date.now();
+  try {
+    const r = await fetch(`${IMAGE_SERVER}/sdapi/v1/txt2img`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt: 'warmup', steps: 8, cfg_scale: 1, width: 256, height: 256, sampler_name: 'Euler', seed: 1, n_iter: 1, batch_size: 1 }), signal: AbortSignal.timeout(300000) });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    await r.json(); log(`sd-server warmup completed in ${((Date.now() - t0) / 1000).toFixed(2)}s`);
+  } catch (e) { log('sd-server warmup failed:', e.message); }
+  return true;
+}
 async function runImageJob(job) {
   try {
     const req = JSON.parse(Buffer.from(job.body || '', 'base64').toString('utf8') || '{}');
     const [w, h] = String(req.size || '1024x1024').toLowerCase().split('x').map((n) => Math.max(256, Math.min(1536, parseInt(n, 10) || 1024)));
     const width = w, height = h;
+    try {
+      const payload = { prompt: String(req.prompt || ''), negative_prompt: String(req.negative_prompt || ''), steps: Number(req.steps || 8), cfg_scale: 1.0, width, height, sampler_name: 'Euler', seed: Number.isFinite(Number(req.seed)) && Number(req.seed) >= 0 ? Number(req.seed) : -1, n_iter: 1, batch_size: 1 };
+      const r = await fetch(`${IMAGE_SERVER}/sdapi/v1/txt2img`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(Math.max(30000, Number(req.timeoutMs) || 300000)) });
+      if (!r.ok) throw new Error(`sd-server HTTP ${r.status}`);
+      const out = await r.json(); const b64 = Array.isArray(out.images) ? out.images[0] : '';
+      if (!b64) throw new Error('sd-server returned no image');
+      return { id: job.id, status: 200, headers: { 'content-type': 'application/json' }, bodyBase64: Buffer.from(JSON.stringify({ __dshRemoteImage: true, base64: b64, width, height })).toString('base64') };
+    } catch (warmErr) { log(`warm sd-server failed (${warmErr.message}); fallback to sd-cli`); }
     const bin = path.join(IMAGE_DIR, 'bin', 'sd-cli.exe');
     const nested = path.join(IMAGE_DIR, 'models', IMAGE_MODEL);
     const root = fs.existsSync(path.join(nested, 'dit-q4.gguf')) ? nested : IMAGE_DIR;
@@ -178,4 +218,5 @@ async function loop() {
     }
   }
 }
+if (IMAGE_MODEL) await ensureImageServer();
 loop();
