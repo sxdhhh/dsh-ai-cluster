@@ -1,15 +1,13 @@
 #!/usr/bin/env node
 /**
- * DSH Cluster Worker Agent（Windows/Linux 通用，仅需 Node 18+，只出站）
- * 主动长轮询中心网关：POST {CENTER_URL}/agent/poll，领取推理任务后访问本机 Ollama，
- * 再 POST /agent/result 回传。中心网关无需、也无法主动连接本机；不需要公网 IP/Tailscale。
- * 环境变量或参数：
- *   CENTER_URL=https://ssh.sxdshh.kdns.fr   中心网关（不含 /v1）
- *   AGENT_TOKEN=<网关 cluster.agentToken>
- *   NODE_NAME=gpu-3060-01
- *   OLLAMA_URL=http://127.0.0.1:11434
- *   MODELS=model1,model2（可选，强制声明；默认每次向 Ollama /v1/models 同步）
+ * DSH Cluster Worker Agent v2（原生 Windows/Linux，仅需 Node 18+，只主动出站）
+ * 1) HTTPS 经 CF 长轮询 /agent/poll 注册并领取信令（中心地址/令牌/模型可完全由管理员生成的 BAT 内嵌）。
+ * 2) 收到网关 UDP 候选和 nonce 后主动发 HELLO 打洞；网关从真实来源学得本机映射并回 HELLO_ACK。
+ * 3) 直连就绪后推理任务优先走 AES-256-GCM 加密 UDP（分片/ACK/重传），结果原路返回；UDP 不可用自动回退 CF 长轮询。
+ * 4) 每 2 秒 HELLO 保活、断线立即自动重连，不监听任何入站端口。
  */
+import dgram from 'node:dgram';
+import crypto from 'node:crypto';
 const arg = (name, def = '') => {
   const hit = process.argv.slice(2).find((a) => a.startsWith(`--${name}=`));
   return hit ? hit.slice(name.length + 3) : (process.env[name.toUpperCase().replace(/-/g, '_')] ?? def);
@@ -19,67 +17,128 @@ const TOKEN = arg('token', process.env.AGENT_TOKEN || '');
 const NAME = arg('name', process.env.NODE_NAME || process.env.COMPUTERNAME || 'gpu-node');
 const OLLAMA = arg('ollama', process.env.OLLAMA_URL || 'http://127.0.0.1:11434').replace(/\/+$/, '');
 const FORCE_MODELS = arg('models', process.env.MODELS || '').split(',').map((s) => s.trim()).filter(Boolean);
-if (!TOKEN) { console.error('缺少 AGENT_TOKEN / --token='); process.exit(2); }
+if (!TOKEN) { console.error('missing agent token'); process.exit(2); }
 const auth = { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const log = (...a) => console.log(new Date().toISOString(), ...a);
 let models = FORCE_MODELS.slice();
 let stopping = false;
 process.on('SIGINT', () => { stopping = true; process.exit(0); });
 process.on('SIGTERM', () => { stopping = true; process.exit(0); });
-const log = (...a) => console.log(new Date().toISOString(), ...a);
+const hmac = (key, s) => crypto.createHmac('sha256', key).update(s).digest('hex');
 
 async function syncModels() {
   if (FORCE_MODELS.length) return true;
   try {
-    const ctl = AbortSignal.timeout(4000);
-    const r = await fetch(`${OLLAMA}/v1/models`, { signal: ctl });
+    const r = await fetch(`${OLLAMA}/v1/models`, { signal: AbortSignal.timeout(4000) });
     if (!r.ok) throw new Error(`Ollama HTTP ${r.status}`);
     const j = await r.json();
-    const ids = (j.data || []).map((m) => m.id).filter(Boolean);
-    models = [...new Set(ids)];
+    models = [...new Set((j.data || []).map((m) => m.id).filter(Boolean))];
     return true;
-  } catch (e) {
-    log('sync Ollama models failed:', e.message);
-    models = [];
-    return false;
-  }
+  } catch (e) { log('sync Ollama models failed:', e.message); models = []; return false; }
 }
-
 async function runJob(job) {
-  const headers = { 'content-type': 'application/json' };
-  if (job.headers && job.headers['content-type']) headers['content-type'] = job.headers['content-type'];
-  const path = String(job.path || '').replace(/^\/+/, '');
+  const headers = { 'content-type': (job.headers && job.headers['content-type']) || 'application/json' };
   const init = { method: job.method || 'POST', headers };
   if (job.body) init.body = Buffer.from(job.body, 'base64');
   try {
-    const r = await fetch(`${OLLAMA}/v1/${path}`, init);
+    const r = await fetch(`${OLLAMA}/v1/${String(job.path || '').replace(/^\/+/, '')}`, init);
     const buf = Buffer.from(await r.arrayBuffer());
-    const ct = r.headers.get('content-type') || 'application/json; charset=utf-8';
-    return { id: job.id, status: r.status, headers: { 'content-type': ct }, bodyBase64: buf.toString('base64') };
-  } catch (e) {
-    return { id: job.id, error: String(e.message || e) };
+    return { id: job.id, status: r.status, headers: { 'content-type': r.headers.get('content-type') || 'application/json; charset=utf-8' }, bodyBase64: buf.toString('base64') };
+  } catch (e) { return { id: job.id, error: String(e.message || e) }; }
+}
+
+// ================= UDP direct data plane =================
+let signalNonce = '', udpKey = null, candidates = [], udpReady = false, lastAckAt = 0;
+const reassembly = new Map(); const pendingOut = new Map();
+const sock = dgram.createSocket('udp4');
+function sendControl(t) {
+  if (!udpKey || !signalNonce || !candidates.length) return;
+  const j = JSON.stringify({ t, n: signalNonce, name: NAME, h: hmac(udpKey, `${t}:${signalNonce}`) });
+  const b = Buffer.concat([Buffer.from([1]), Buffer.from(j)]);
+  for (const c of candidates) sock.send(b, c.port, c.address, () => {});
+}
+function sendHello() { sendControl('hello'); }
+function sendFragments(blob, fixedId) {
+  const id = fixedId || crypto.randomInt(1, 0xffffffff), total = Math.ceil(blob.length / 1200);
+  return new Promise((resolve) => {
+    let attempts = 0, done = false, timer = null; const addr = { address: lastGwAddr.address, port: lastGwAddr.port };
+    const send = () => {
+      if (done) return; attempts++;
+      for (let i = 0; i < total; i++) {
+        const h = Buffer.alloc(9); h[0] = 2; h.writeUInt32BE(id, 1); h.writeUInt16BE(total, 5); h.writeUInt16BE(i, 7);
+        sock.send(Buffer.concat([h, blob.subarray(i * 1200, (i + 1) * 1200)]), addr.port, addr.address, () => {});
+      }
+      if (attempts >= 5) { done = true; pendingOut.delete(id); resolve(false); return; }
+      timer = setTimeout(send, 350);
+    };
+    pendingOut.set(id, () => { if (!done) { done = true; clearTimeout(timer); resolve(true); } });
+    send();
+  });
+}
+function encrypt(obj) {
+  const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', udpKey, iv);
+  const enc = Buffer.concat([c.update(Buffer.from(JSON.stringify(obj), 'utf8')), c.final()]);
+  return Buffer.concat([iv, enc, c.getAuthTag()]);
+}
+function decrypt(blob) {
+  const d = crypto.createDecipheriv('aes-256-gcm', udpKey, blob.subarray(0, 12)); d.setAuthTag(blob.subarray(blob.length - 16));
+  return JSON.parse(Buffer.concat([d.update(blob.subarray(12, blob.length - 16)), d.final()]).toString('utf8'));
+}
+let lastGwAddr = null;
+sock.on('message', async (msg, rinfo) => {
+  if (!udpKey || !msg.length) return;
+  const type = msg[0];
+  if (type === 1) {
+    let j; try { j = JSON.parse(msg.subarray(1).toString('utf8')); } catch { return; }
+    if (j.t === 'hello-ack' && j.n === signalNonce && j.h === hmac(udpKey, `hello-ack:${signalNonce}`)) { udpReady = true; lastAckAt = Date.now(); return; }
+    return;
   }
+  if (type === 3 && msg.length >= 5) { const cb = pendingOut.get(msg.readUInt32BE(1)); if (cb) cb(); return; }
+  if (type === 2 && msg.length >= 10) {
+    const id = msg.readUInt32BE(1), total = msg.readUInt16BE(5), idx = msg.readUInt16BE(7); const frag = msg.subarray(9);
+    let r = reassembly.get(id); if (!r) { r = { total, parts: new Array(total), got: 0 }; reassembly.set(id, r); }
+    if (r.total !== total) return;
+    if (!r.parts[idx]) { r.parts[idx] = frag; r.got++; }
+    if (r.got !== r.total) return;
+    reassembly.delete(id);
+    const ack = Buffer.alloc(5); ack[0] = 3; ack.writeUInt32BE(id, 1); sock.send(ack, rinfo.port, rinfo.address, () => {});
+    try {
+      const env = decrypt(Buffer.concat(r.parts)); const job = env.payload || env; lastGwAddr = rinfo; udpReady = true; lastAckAt = Date.now();
+      log(`UDP job ${job.id} ${job.method} /v1/${job.path}`);
+      const result = await runJob(job);
+      await sendFragments(encrypt(result), env.__udpId);
+    } catch (e) { log('UDP job failed:', e.message); }
+  }
+});
+sock.bind(0, '0.0.0.0', () => log('agent udp socket', sock.address().port));
+sock.on('error', (e) => log('agent udp error:', e.message));
+setInterval(() => sendHello(), 2000).unref?.();
+function updateSignal(sig) {
+  if (!sig || !sig.nonce || !Array.isArray(sig.candidates)) return;
+  if (sig.nonce !== signalNonce) { signalNonce = sig.nonce; udpKey = crypto.createHash('sha256').update(`${TOKEN}:${signalNonce}`).digest(); udpReady = false; }
+  candidates = sig.candidates.filter((c) => c && c.address && c.port);
+  sendHello();
 }
 
 async function loop() {
   let backoff = 1000;
-  log(`agent ${NAME} -> ${CENTER} ollama=${OLLAMA}`);
+  log(`agent ${NAME} -> ${CENTER} ollama=${OLLAMA} (UDP direct enabled)`);
   while (!stopping) {
     try {
       await syncModels();
       const r = await fetch(`${CENTER}/agent/poll`, { method: 'POST', headers: auth, body: JSON.stringify({ name: NAME, models }), signal: AbortSignal.timeout(35000) });
-      if (r.status === 401) throw new Error('agent token 被网关拒绝');
+      if (r.status === 401) throw new Error('agent token rejected');
       if (!r.ok) throw new Error(`poll HTTP ${r.status}`);
       backoff = 1000;
-      const { job } = await r.json();
-      if (!job) continue;
-      log(`job ${job.id} ${job.method} /v1/${job.path}`);
+      const data = await r.json();
+      if (data.signal) updateSignal(data.signal);
+      const job = data.job; if (!job) continue;
+      log(`CF job ${job.id} ${job.method} /v1/${job.path}`);
       const result = await runJob(job);
       await fetch(`${CENTER}/agent/result`, { method: 'POST', headers: auth, body: JSON.stringify(result), signal: AbortSignal.timeout(30000) });
     } catch (e) {
-      log('agent error:', e.message, `retry ${backoff}ms`);
-      await sleep(backoff);
-      backoff = Math.min(15000, backoff * 2);
+      log('agent error:', e.message, `retry ${backoff}ms`); await sleep(backoff); backoff = Math.min(15000, backoff * 2);
     }
   }
 }
