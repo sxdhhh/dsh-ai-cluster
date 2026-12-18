@@ -1,0 +1,14 @@
+{
+  // Headscale policy (HuJSON). Least-privilege starting point:
+  // build machines may reach the Ray head control ports and final vLLM ingress.
+  "acls": [
+    {
+      "action": "accept",
+      "src": ["tag:gpu"],
+      "dst": ["tag:gpu:6379", "tag:gpu:8265", "tag:gpu:8000", "tag:gpu:8080"]
+    }
+  ],
+  "tagOwners": {
+    "tag:gpu": ["tag:gpu"]
+  }
+}
