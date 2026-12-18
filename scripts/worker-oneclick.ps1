@@ -122,10 +122,10 @@ $taskName = 'dsh-worker-agent'
 $cmd = "`$env:CENTER_URL='" + $env:CENTER_URL + "';`$env:AGENT_TOKEN='" + $env:AGENT_TOKEN + "';`$env:NODE_NAME='" + $env:NODE_NAME + "';`$env:OLLAMA_URL='http://127.0.0.1:11434';while(`$true){ & '" + $node + "' '" + $agentScript + "'; Start-Sleep -Seconds 3 }"
 $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand $encoded" -WorkingDirectory $Root
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+$triggers = @((New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"), (New-ScheduledTaskTrigger -AtStartup))
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
-Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $triggers -Principal $principal -Settings $settings -Force | Out-Null
 Start-ScheduledTask -TaskName $taskName
 Say "完成：Ollama 已导入 $($cfg.model)，Agent [$($cfg.nodeName)] 正在主动连接 $($cfg.centerUrl)（断开自动重连，登录自启）。"
 Say '网关管理员面板 /panel/nodes 会自动出现这台机子；无需在网关配置任何入站地址。'
