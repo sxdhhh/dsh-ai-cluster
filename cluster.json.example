@@ -1,0 +1,12 @@
+{
+  "headscaleUrl": "https://headscale.example.com",
+  "preauthKey": "<在 Headscale 控制面创建的预授权 Key，可复用，勿提交真实值>",
+  "nodeName": "gpu-3060-01",
+  "role": "worker",
+  "rayHeadIp": "100.64.0.1",
+  "rayPort": 6379,
+  "vllmPort": 8000,
+  "model": "qwen3.5-9b-heretic",
+  "tags": "tag:gpu",
+  "acceptRoutes": false
+}
