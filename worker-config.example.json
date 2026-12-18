@@ -1,0 +1,8 @@
+{
+  "centerUrl": "https://ssh.sxdshh.kdns.fr",
+  "agentToken": "<中心 dsh-public config.json 的 cluster.agentToken>",
+  "nodeName": "gpu-3060-01",
+  "model": "qwen3.5-9b-heretic",
+  "ollamaModels": "C:\\dsh-cluster\\ollama-models",
+  "outputDir": "C:\\dsh-cluster"
+}
