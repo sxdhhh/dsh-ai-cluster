@@ -1,0 +1,92 @@
+{
+    "schema":  1,
+    "threads":  32,
+    "minSpeedMBps":  1,
+    "officialBase":  "https://huggingface.co",
+    "mirrorBase":  "https://hf-mirror.com",
+    "models":  [
+                   {
+                       "id":  "qwen3.5-9b-heretic",
+                       "label":  "Qwen3.5-9B-heretic-v2 (Q4_K_M, 文本/多模态)",
+                       "kind":  "llm",
+                       "engine":  "vllm-or-llama.cpp",
+                       "recommendedGpu":  "RTX 3060 12G 可单卡运行；集群可作为 Ray/vLLM 数据并行副本",
+                       "files":  [
+                                     {
+                                         "name":  "Qwen3.5-9B-heretic-v2.Q4_K_M.gguf",
+                                         "dest":  "models/qwen3.5-9b-heretic/Qwen3.5-9B-heretic-v2.Q4_K_M.gguf",
+                                         "repo":  "mradermacher/Qwen3.5-9B-heretic-v2-GGUF",
+                                         "rfilename":  "Qwen3.5-9B-heretic-v2.Q4_K_M.gguf",
+                                         "size":  5629109696,
+                                         "sha256":  "92c996eaa58f14d0fa01a2558369c29d0388d2d1ed7f84150148ff5227afe59c"
+                                     },
+                                     {
+                                         "name":  "Qwen3.5-9B-heretic-v2.mmproj-Q8_0.gguf",
+                                         "dest":  "models/qwen3.5-9b-heretic/Qwen3.5-9B-heretic-v2.mmproj-Q8_0.gguf",
+                                         "repo":  "mradermacher/Qwen3.5-9B-heretic-v2-GGUF",
+                                         "rfilename":  "Qwen3.5-9B-heretic-v2.mmproj-Q8_0.gguf",
+                                         "size":  624229824,
+                                         "sha256":  "1065dae13c31cbb59f39413f8ed35f71058d139b3f550d90b47c79dcbb564dca"
+                                     }
+                                 ]
+                   },
+                   {
+                       "id":  "qwen3-vl-8b-abliterated",
+                       "label":  "Qwen3-VL-8B-Instruct-abliterated-v2 (Q4_K_M, 视觉)",
+                       "kind":  "vlm",
+                       "engine":  "vllm-or-llama.cpp",
+                       "recommendedGpu":  "RTX 3060 12G 可单卡运行",
+                       "files":  [
+                                     {
+                                         "name":  "Qwen3-VL-8B-Instruct-abliterated-v2.Q4_K_M.gguf",
+                                         "dest":  "models/qwen3-vl-8b-abliterated/Qwen3-VL-8B-Instruct-abliterated-v2.Q4_K_M.gguf",
+                                         "repo":  "prithivMLmods/Qwen3-VL-8B-Instruct-abliterated-v2-GGUF",
+                                         "rfilename":  "Qwen3-VL-8B-Instruct-abliterated-v2.Q4_K_M.gguf",
+                                         "size":  5027785824,
+                                         "sha256":  "aa3e702cbb2390c2e344592ebf3298fcafdac6c5df67aefa024f11dea521817f"
+                                     },
+                                     {
+                                         "name":  "Qwen3-VL-8B-Instruct-abliterated-v2.mmproj-Q8_0.gguf",
+                                         "dest":  "models/qwen3-vl-8b-abliterated/Qwen3-VL-8B-Instruct-abliterated-v2.mmproj-Q8_0.gguf",
+                                         "repo":  "prithivMLmods/Qwen3-VL-8B-Instruct-abliterated-v2-GGUF",
+                                         "rfilename":  "Qwen3-VL-8B-Instruct-abliterated-v2.mmproj-Q8_0.gguf",
+                                         "size":  752290272,
+                                         "sha256":  "08769ef6e39797a411c80524780d8261b07e1ab1e86b887ccb675b099e7ec53a"
+                                     }
+                                 ]
+                   },
+                   {
+                       "id":  "qwen-image-2.1-turbo-uncensored",
+                       "label":  "Qwen-Image-2.1-Turbo Uncensored (Q4_K, 生图)",
+                       "kind":  "image",
+                       "engine":  "stable-diffusion.cpp",
+                       "recommendedGpu":  "RTX 3060 12G：8步生图，建议 --offload-to-cpu",
+                       "files":  [
+                                     {
+                                         "name":  "dit-q4.gguf",
+                                         "dest":  "models/qwen-image-2.1-turbo-uncensored/dit-q4.gguf",
+                                         "repo":  "AtomicChat/Qwen-Image-2.1-Turbo-GGUF",
+                                         "rfilename":  "Qwen-Image-2.1-Turbo-AD-Q4_K.gguf",
+                                         "size":  4201694944,
+                                         "sha256":  "4bb73c53cbe284bbd6d69b9fdc59539c531f0389dd2aa567663d777f8130bc59"
+                                     },
+                                     {
+                                         "name":  "encoder-q4.gguf",
+                                         "dest":  "models/qwen-image-2.1-turbo-uncensored/encoder-q4.gguf",
+                                         "repo":  "AtomicChat/Qwen-Image-2.1-Turbo-Uncensored-GGUF",
+                                         "rfilename":  "Qwen-Image-2.1-Turbo-Uncensored-AD-Q4_K.gguf",
+                                         "size":  5287517120,
+                                         "sha256":  "8123f36d2b3e562deef164dffdae33bdb1d152797ad10bb630827eaa7bce795d"
+                                     },
+                                     {
+                                         "name":  "vae.safetensors",
+                                         "dest":  "models/qwen-image-2.1-turbo-uncensored/vae.safetensors",
+                                         "repo":  "Comfy-Org/Qwen-Image-2.1",
+                                         "rfilename":  "vae/qwen_image_2.1_vae_bf16.safetensors",
+                                         "size":  675509688,
+                                         "sha256":  "bb21f7473051e1ac368515dd3f2e15cd44d7a11748ee8823e1ddca3e4876b7c9"
+                                     }
+                                 ]
+                   }
+               ]
+}
