@@ -8,6 +8,10 @@
  */
 import dgram from 'node:dgram';
 import crypto from 'node:crypto';
+import os from 'node:os';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
 const arg = (name, def = '') => {
   const hit = process.argv.slice(2).find((a) => a.startsWith(`--${name}=`));
   return hit ? hit.slice(name.length + 3) : (process.env[name.toUpperCase().replace(/-/g, '_')] ?? def);
@@ -17,17 +21,21 @@ const TOKEN = arg('token', process.env.AGENT_TOKEN || '');
 const NAME = arg('name', process.env.NODE_NAME || process.env.COMPUTERNAME || 'gpu-node');
 const OLLAMA = arg('ollama', process.env.OLLAMA_URL || 'http://127.0.0.1:11434').replace(/\/+$/, '');
 const FORCE_MODELS = arg('models', process.env.MODELS || '').split(',').map((s) => s.trim()).filter(Boolean);
+const IMAGE_MODEL = arg('image-model', process.env.IMAGE_MODEL || '');
+const IMAGE_DIR = arg('image-dir', process.env.IMAGE_DIR || 'C:\\dsh-cluster');
 if (!TOKEN) { console.error('missing agent token'); process.exit(2); }
 const auth = { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const INSTANCE = crypto.randomBytes(6).toString('hex');
 const log = (...a) => console.log(new Date().toISOString(), ...a);
-let models = FORCE_MODELS.slice();
+let models = IMAGE_MODEL ? [IMAGE_MODEL] : FORCE_MODELS.slice();
 let stopping = false;
 process.on('SIGINT', () => { stopping = true; process.exit(0); });
 process.on('SIGTERM', () => { stopping = true; process.exit(0); });
 const hmac = (key, s) => crypto.createHmac('sha256', key).update(s).digest('hex');
 
 async function syncModels() {
+  if (IMAGE_MODEL) return true;
   if (FORCE_MODELS.length) return true;
   try {
     const r = await fetch(`${OLLAMA}/v1/models`, { signal: AbortSignal.timeout(4000) });
@@ -37,7 +45,35 @@ async function syncModels() {
     return true;
   } catch (e) { log('sync Ollama models failed:', e.message); models = []; return false; }
 }
+const IMG_SIGMAS = '1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568,0.0';
+async function runImageJob(job) {
+  try {
+    const req = JSON.parse(Buffer.from(job.body || '', 'base64').toString('utf8') || '{}');
+    const [w, h] = String(req.size || '1024x1024').toLowerCase().split('x').map((n) => Math.max(256, Math.min(1536, parseInt(n, 10) || 1024)));
+    const width = w, height = h;
+    const bin = path.join(IMAGE_DIR, 'bin', 'sd-cli.exe');
+    const nested = path.join(IMAGE_DIR, 'models', IMAGE_MODEL);
+    const root = fs.existsSync(path.join(nested, 'dit-q4.gguf')) ? nested : IMAGE_DIR;
+    const out = path.join(os.tmpdir(), `dsh-remote-img-${crypto.randomBytes(6).toString('hex')}.png`);
+    const args = ['--diffusion-model', path.join(root, 'dit-q4.gguf'), '--llm', path.join(root, 'encoder-q4.gguf'), '--vae', path.join(root, 'vae.safetensors'),
+      '-p', String(req.prompt || ''), '--steps', String(req.steps || 8), '--cfg-scale', '1.0', '--sampling-method', 'euler', '--sigmas', IMG_SIGMAS,
+      '-W', String(width), '-H', String(height), '--attn-type', 'diffusion=flash', '--offload-to-cpu', '-o', out];
+    if (req.negative_prompt) args.push('-n', String(req.negative_prompt));
+    if (Number.isFinite(Number(req.seed)) && Number(req.seed) >= 0) args.push('--seed', String(req.seed));
+    await new Promise((resolve, reject) => {
+      const child = spawn(bin, args, { cwd: path.join(IMAGE_DIR, 'bin'), windowsHide: true });
+      let tail = ''; const keep = (c) => { tail = (tail + c.toString()).slice(-1200); };
+      child.stdout.on('data', keep); child.stderr.on('data', keep);
+      const timer = setTimeout(() => { try { child.kill(); } catch {} reject(new Error('sd-cli timeout')); }, Math.max(30000, Number(req.timeoutMs) || 300000));
+      child.on('error', (e) => { clearTimeout(timer); reject(e); });
+      child.on('close', (code) => { clearTimeout(timer); if (code === 0) resolve(); else reject(new Error(`sd-cli exit ${code} ${tail.slice(-240)}`)); });
+    });
+    const png = fs.readFileSync(out); try { fs.unlinkSync(out); } catch {}
+    return { id: job.id, status: 200, headers: { 'content-type': 'application/json' }, bodyBase64: Buffer.from(JSON.stringify({ __dshRemoteImage: true, base64: png.toString('base64'), width, height })).toString('base64') };
+  } catch (e) { return { id: job.id, error: String(e.message || e).slice(0, 500) }; }
+}
 async function runJob(job) {
+  if (IMAGE_MODEL && (job.model === IMAGE_MODEL || String(job.path || '').includes('images/'))) return runImageJob(job);
   const headers = { 'content-type': (job.headers && job.headers['content-type']) || 'application/json' };
   const init = { method: job.method || 'POST', headers };
   if (job.body) init.body = Buffer.from(job.body, 'base64');
@@ -54,20 +90,20 @@ const reassembly = new Map(); const pendingOut = new Map();
 const sock = dgram.createSocket('udp4');
 function sendControl(t) {
   if (!udpKey || !signalNonce || !candidates.length) return;
-  const j = JSON.stringify({ t, n: signalNonce, name: NAME, h: hmac(udpKey, `${t}:${signalNonce}`) });
+  const j = JSON.stringify({ t, n: signalNonce, name: NAME, instance: INSTANCE, h: hmac(udpKey, t === 'hello' ? `hello:${signalNonce}:${INSTANCE}` : `${t}:${signalNonce}`) });
   const b = Buffer.concat([Buffer.from([1]), Buffer.from(j)]);
   for (const c of candidates) sock.send(b, c.port, c.address, () => {});
 }
 function sendHello() { sendControl('hello'); }
 function sendFragments(blob, fixedId) {
-  const id = fixedId || crypto.randomInt(1, 0xffffffff), total = Math.ceil(blob.length / 1200);
+  const CHUNK = 4000; const id = fixedId || crypto.randomInt(1, 0xffffffff), total = Math.ceil(blob.length / CHUNK);
   return new Promise((resolve) => {
     let attempts = 0, done = false, timer = null; const addr = { address: lastGwAddr.address, port: lastGwAddr.port };
     const send = () => {
       if (done) return; attempts++;
       for (let i = 0; i < total; i++) {
         const h = Buffer.alloc(9); h[0] = 2; h.writeUInt32BE(id, 1); h.writeUInt16BE(total, 5); h.writeUInt16BE(i, 7);
-        sock.send(Buffer.concat([h, blob.subarray(i * 1200, (i + 1) * 1200)]), addr.port, addr.address, () => {});
+        sock.send(Buffer.concat([h, blob.subarray(i * CHUNK, (i + 1) * CHUNK)]), addr.port, addr.address, () => {});
       }
       if (attempts >= 5) { done = true; pendingOut.delete(id); resolve(false); return; }
       timer = setTimeout(send, 350);
@@ -111,7 +147,7 @@ sock.on('message', async (msg, rinfo) => {
     } catch (e) { log('UDP job failed:', e.message); }
   }
 });
-sock.bind(0, '0.0.0.0', () => log('agent udp socket', sock.address().port));
+sock.bind(0, '0.0.0.0', () => { try { sock.setRecvBufferSize(8 * 1024 * 1024); sock.setSendBufferSize(8 * 1024 * 1024); } catch {} log('agent udp socket', sock.address().port); });
 sock.on('error', (e) => log('agent udp error:', e.message));
 setInterval(() => sendHello(), 2000).unref?.();
 function updateSignal(sig) {
