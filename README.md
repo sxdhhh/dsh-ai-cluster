@@ -142,3 +142,11 @@ PowerShell 参数：`-Model <id>`、`-Threads 32`、`-MinSpeedMBps 1.0`、`-Prox
 - 开机自启：worker 计划任务 AtLogOn+AtStartup；中心 dsh-public、mgcloud 均已 Running。
 - 实测：本机 mock Ollama + worker-agent 主动打洞成功，网关日志 agent udp direct，worker 日志 UDP job，chat HTTP 200 121ms，未走 CF。
 - 仍为原生 Windows 数据并行 Ollama 副本，不是 vLLM/NCCL 模型切分。
+
+
+### v1.2.1 补齐第三个生图模型集群节点
+
+- 零配置 BAT 第三选项 qwen-image-2.1-turbo-uncensored：自动下载 Qwen-Image 2.1 Turbo Uncensored 三件套 + stable-diffusion.cpp CUDA12 运行时，本机 sd-cli 出图。
+- worker-agent 支持 IMAGE_MODEL/IMAGE_DIR，图片结果 base64 经同一加密 UDP 分片通道回传网关保存为签名 PNG URL；本地 sd-cli 仍作无节点备份。
+- 实测：本机 worker-agent 用 C:\\llm\\img 作为远端节点，512 与 256 生图 HTTP 200；稳态日志 UDP job ... /v1/images/generations，访问日志 image-agent gpu-3060-img 256x256 ... 6.2s，未走 CF。
+- 一键自动安装 sd 运行时/导入仅在脚本语法和现有模型路径联调，真实 3060 新机未跑。
