@@ -104,21 +104,24 @@ if ($isImage) {
     foreach ($asset in @(@{n='sd.zip';u="https://github.com/leejet/stable-diffusion.cpp/releases/download/$tag/sd-master-da52b0f-bin-win-cuda12-x64.zip"}, @{n='cudart.zip';u="https://github.com/leejet/stable-diffusion.cpp/releases/download/$tag/cudart-sd-bin-win-cu12-x64.zip"})) {
       $arc = Join-Path $env:TEMP $asset.n
       Say "下载生图运行时 $($asset.n)..."
-      & curl.exe -fsSL --retry 3 -m 900 -o $arc $asset.u
+      & curl.exe -fsSL --connect-timeout 15 -m 900 -o $arc ("https://cdn.akaere.online/" + $asset.u)
+      if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $arc)) { & curl.exe -fsSL --retry 3 -m 900 -o $arc $asset.u }
       if ($LASTEXITCODE -ne 0) { throw "生图运行时下载失败：$($asset.u)" }
       if (Test-Path (Join-Path $env:SystemRoot 'System32\tar.exe')) { & (Join-Path $env:SystemRoot 'System32\tar.exe') -xf $arc -C $bin } else { Expand-Archive -LiteralPath $arc -DestinationPath $bin -Force }
       Remove-Item $arc -Force -ErrorAction SilentlyContinue
     }
   }
-  $env:IMAGE_MODEL = [string]$cfg.model; $env:IMAGE_DIR = $out
+  $env:IMAGE_MODEL = [string]$cfg.model; $env:IMAGE_DIR = $out; $env:IMAGE_MAX_VRAM = '10'
 } else {
 # 启动本机 Ollama（仅回环）并导入 GGUF
 $env:OLLAMA_MODELS = $models
 $env:OLLAMA_HOST = '127.0.0.1:11434'
-$env:OLLAMA_KEEP_ALIVE = '5m'
+$env:OLLAMA_KEEP_ALIVE = '-1'
 $env:OLLAMA_FLASH_ATTENTION = '1'
 $env:OLLAMA_NUM_PARALLEL = '4'
 $env:OLLAMA_MAX_LOADED_MODELS = '1'
+$env:OLLAMA_KV_CACHE_TYPE = 'q8_0'
+$env:OLLAMA_LOAD_TIMEOUT = '30m'
 $tcp = New-Object Net.Sockets.TcpClient
 $up = $false
 try { $iar = $tcp.BeginConnect('127.0.0.1', 11434, $null, $null); $up = $iar.AsyncWaitHandle.WaitOne(500) -and $tcp.Connected } catch {} finally { $tcp.Dispose() }
@@ -126,11 +129,18 @@ if (-not $up) { Start-Process -FilePath $ollama -ArgumentList 'serve' -WindowSty
 $mf = Join-Path $env:TEMP ("dsh-worker-{0}.Modelfile" -f $cfg.model)
 $lines = @()
 foreach ($f in $profile.files) { $lines += ('FROM "' + (Join-Path $out ($f.dest -replace '/', '\')) + '"') }
-$lines += @('PARAMETER num_ctx 32768', 'PARAMETER num_thread 32', 'PARAMETER temperature 0.7')
+$lines += @('PARAMETER num_ctx 32768', 'PARAMETER num_thread 32', 'PARAMETER num_batch 512', 'PARAMETER temperature 0.7')
 [IO.File]::WriteAllText($mf, ($lines -join "`r`n") + "`r`n", (New-Object Text.UTF8Encoding($false)))
 Say "导入 Ollama 模型标签 $($cfg.model)..."
 & $ollama create $cfg.model -f $mf
 Remove-Item $mf -Force -ErrorAction SilentlyContinue
+# 安装完成立即预热到 GPU/显存并永久驻留（随后开机守护也会再次确保预热）。
+try {
+  $warmBody = @{ model = [string]$cfg.model; messages = @(@{ role = 'user'; content = 'hi' }); stream = $false; think = $false; keep_alive = -1; options = @{ num_predict = 1; num_ctx = 32768; num_batch = 512; num_thread = 32 } } | ConvertTo-Json -Depth 8 -Compress
+  $t0 = Get-Date
+  $warm = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:11434/api/chat' -ContentType 'application/json' -Body $warmBody -TimeoutSec 300
+  Say ("模型预热完成并常驻显存：{0}，耗时 {1:N1}s" -f $cfg.model, ((Get-Date) - $t0).TotalSeconds)
+} catch { Say "预热失败，Agent 启动后会继续重试：$($_.Exception.Message)" }
 }
 
 $agentScript = Join-Path $Root 'worker-agent.mjs'
@@ -138,14 +148,12 @@ $state = Join-Path $out 'run'; New-Item -ItemType Directory -Force -Path $state 
 $env:CENTER_URL = [string]$cfg.centerUrl; $env:AGENT_TOKEN = [string]$cfg.agentToken; $env:NODE_NAME = [string]$cfg.nodeName; $env:OLLAMA_URL = 'http://127.0.0.1:11434'
 $env:AGENT_NODE = $node; $env:AGENT_SCRIPT = $agentScript
 $taskName = 'dsh-worker-agent'
-$imgArgs = if ($isImage) { " --image-model='" + $cfg.model + "' --image-dir='" + $out + "'" } else { '' }
-$cmd = "`$env:CENTER_URL='" + $env:CENTER_URL + "';`$env:AGENT_TOKEN='" + $env:AGENT_TOKEN + "';`$env:NODE_NAME='" + $env:NODE_NAME + "';`$env:OLLAMA_URL='http://127.0.0.1:11434';while(`$true){ & '" + $node + "' '" + $agentScript + "'" + $imgArgs + "; Start-Sleep -Seconds 3 }"
-$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand $encoded" -WorkingDirectory $Root
+$supervisor = Join-Path $Root 'scripts\worker-supervisor.ps1'
+$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ("-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"{0}`" -ConfigFile `"{1}`" -Root `"{2}`"" -f $supervisor, $ConfigFile, $Root) -WorkingDirectory $Root
 $triggers = @((New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"), (New-ScheduledTaskTrigger -AtStartup))
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $triggers -Principal $principal -Settings $settings -Force | Out-Null
 Start-ScheduledTask -TaskName $taskName
-Say "完成：$($cfg.model) 已部署，Agent [$($cfg.nodeName)] 正在主动连接 $($cfg.centerUrl)（断开自动重连，开机自启）。"
+Say "完成：$($cfg.model) 已部署并预热常驻；Agent [$($cfg.nodeName)] 正在主动连接 $($cfg.centerUrl)（断开自动重连，开机自启）。"
 Say '网关管理员面板 /panel/nodes 会自动出现这台机子；无需在网关配置任何入站地址。'
