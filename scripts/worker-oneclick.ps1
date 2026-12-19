@@ -65,18 +65,93 @@ $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 if (-not $isAdmin) { throw '请用管理员运行 worker-oneclick.bat' }
 
 function Find-Node {
-  foreach ($p in @('C:\Program Files\nodejs\node.exe', $env:DSH_PUBLIC_NODE, (Get-Command node.exe -ErrorAction SilentlyContinue).Source)) { if ($p -and (Test-Path -LiteralPath $p)) { return $p } }
+  foreach ($p in @('C:\Program Files\nodejs\node.exe', (Join-Path $Root 'node\node.exe'), $env:DSH_PUBLIC_NODE, (Get-Command node.exe -ErrorAction SilentlyContinue).Source)) { if ($p -and (Test-Path -LiteralPath $p)) { return $p } }
   return $null
 }
-function Find-Ollama { $p = Join-Path $env:LOCALAPPDATA 'Programs\Ollama\ollama.exe'; if (Test-Path -LiteralPath $p) { return $p }; return $null }
+function Find-Ollama {
+  foreach ($p in @((Join-Path $env:LOCALAPPDATA 'Programs\Ollama\ollama.exe'), 'C:\Program Files\Ollama\ollama.exe')) { if ($p -and (Test-Path -LiteralPath $p)) { return $p } }
+  return $null
+}
+function Install-NodePortable {
+  # 不依赖 winget：直接下载 Node LTS zip（国内镜像优先），解压到 C:\Program Files\nodejs
+  $ver = ''
+  foreach ($idxUrl in @('https://npmmirror.com/mirrors/node/index.json', 'https://nodejs.org/dist/index.json')) {
+    try {
+      $idx = Invoke-RestMethod -Uri $idxUrl -TimeoutSec 20 -UseBasicParsing
+      $rel = @($idx | Where-Object { $_.lts }) | Select-Object -First 1
+      if ($rel -and $rel.version) { $ver = [string]$rel.version; break }
+    } catch { }
+  }
+  if (-not $ver) { $ver = 'v22.12.0' }
+  $file = "node-$ver-win-x64.zip"
+  $urls = @(
+    "https://npmmirror.com/mirrors/node/$ver/$file",
+    "https://nodejs.org/dist/$ver/$file",
+    "https://mirrors.aliyun.com/nodejs-release/$ver/$file"
+  )
+  $zip = Join-Path $env:TEMP $file
+  $ok = $false
+  foreach ($u in $urls) {
+    try {
+      & curl.exe -fsSL --connect-timeout 15 -m 900 -o $zip $u
+      if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $zip) -and (Get-Item -LiteralPath $zip).Length -gt 10MB) { $ok = $true; break }
+    } catch { }
+  }
+  if (-not $ok) { throw "Node.js 下载失败（$ver）" }
+  $tmp = Join-Path $env:TEMP ("node-extract-" + [guid]::NewGuid().ToString('N'))
+  Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force
+  $inner = Get-ChildItem -LiteralPath $tmp -Directory | Select-Object -First 1
+  if (-not $inner -or -not (Test-Path -LiteralPath (Join-Path $inner.FullName 'node.exe'))) { throw 'Node.js 压缩包结构异常' }
+  $dest = 'C:\Program Files\nodejs'
+  New-Item -ItemType Directory -Force -Path $dest | Out-Null
+  Copy-Item -Path (Join-Path $inner.FullName '*') -Destination $dest -Recurse -Force
+  Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+  try {
+    $mp = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    if ($mp -and (@($mp -split ';' | Where-Object { $_.TrimEnd('\') -ieq $dest }).Count -eq 0)) {
+      [Environment]::SetEnvironmentVariable('Path', ($mp.TrimEnd(';') + ';' + $dest), 'Machine')
+    }
+  } catch { }
+}
+function Install-OllamaSetup {
+  # 不依赖 winget：直接下载官方 OllamaSetup.exe 静默安装
+  $setup = Join-Path $env:TEMP 'OllamaSetup.exe'
+  $urls = @(
+    'https://ollama.com/download/OllamaSetup.exe',
+    'https://github.com/ollama/ollama/releases/latest/download/OllamaSetup.exe',
+    'https://cdn.akaere.online/https://github.com/ollama/ollama/releases/latest/download/OllamaSetup.exe'
+  )
+  $ok = $false
+  foreach ($u in $urls) {
+    try {
+      & curl.exe -fsSL --connect-timeout 15 -m 1200 -o $setup $u
+      if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $setup) -and (Get-Item -LiteralPath $setup).Length -gt 100MB) { $ok = $true; break }
+    } catch { }
+  }
+  if (-not $ok) { throw 'OllamaSetup.exe 下载失败' }
+  Say '运行 Ollama 静默安装（约 1~2 分钟）...'
+  $p = Start-Process -FilePath $setup -ArgumentList '/SILENT', '/NORESTART' -PassThru -WindowStyle Hidden
+  $null = $p.WaitForExit(900000)
+  Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue
+}
 if (-not (Find-Node)) {
   Say '安装 Node.js LTS（供 worker-agent 主动拨号守护）...'
-  & winget.exe install --id OpenJS.NodeJS.LTS -e --silent --accept-source-agreements --accept-package-agreements
+  try { Install-NodePortable } catch { Say "Node 直链安装失败：$($_.Exception.Message)" }
+  if (-not (Find-Node)) {
+    Say '尝试 winget 安装 Node.js LTS...'
+    $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { & winget.exe install --id OpenJS.NodeJS.LTS -e --silent --accept-source-agreements --accept-package-agreements 2>$null | Out-Null } catch { } finally { $ErrorActionPreference = $prevEap }
+  }
 }
 $node = Find-Node; if (-not $node) { throw 'Node.js 安装后仍找不到 node.exe' }
 if (-not $isImage -and -not (Find-Ollama)) {
   Say '安装官方 Ollama（静默）...'
-  & winget.exe install --id Ollama.Ollama -e --silent --accept-source-agreements --accept-package-agreements
+  try { Install-OllamaSetup } catch { Say "Ollama 直链安装失败：$($_.Exception.Message)" }
+  if (-not (Find-Ollama)) {
+    $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { & winget.exe install --id Ollama.Ollama -e --silent --accept-source-agreements --accept-package-agreements 2>$null | Out-Null } catch { } finally { $ErrorActionPreference = $prevEap }
+  }
   Start-Sleep 3
 }
 $ollama = if ($isImage) { $null } else { Find-Ollama }
