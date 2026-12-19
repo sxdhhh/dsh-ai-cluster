@@ -115,24 +115,87 @@ function Install-NodePortable {
   } catch { }
 }
 function Install-OllamaSetup {
-  # 不依赖 winget：直接下载官方 OllamaSetup.exe 静默安装
+  # 不依赖 winget：分段并发下载官方 OllamaSetup.exe（cdn.akaere.online 优先，支持 Range 时 8 段），校验总大小后静默安装
   $setup = Join-Path $env:TEMP 'OllamaSetup.exe'
-  $urls = @(
+  $sources = @(
+    'https://cdn.akaere.online/https://github.com/ollama/ollama/releases/latest/download/OllamaSetup.exe',
     'https://ollama.com/download/OllamaSetup.exe',
     'https://github.com/ollama/ollama/releases/latest/download/OllamaSetup.exe',
-    'https://cdn.akaere.online/https://github.com/ollama/ollama/releases/latest/download/OllamaSetup.exe'
+    'https://gh-proxy.com/https://github.com/ollama/ollama/releases/latest/download/OllamaSetup.exe'
   )
-  $ok = $false
-  foreach ($u in $urls) {
-    try {
-      & curl.exe -fsSL --connect-timeout 15 -m 1200 -o $setup $u
-      if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $setup) -and (Get-Item -LiteralPath $setup).Length -gt 100MB) { $ok = $true; break }
-    } catch { }
+  if (Test-Path -LiteralPath $setup) { Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue }
+  $done = $false
+  foreach ($src in $sources) {
+    if ($done) { break }
+    $total = 0
+    $hdrs = ''
+    $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { $hdrs = (& curl.exe -s -L -m 20 --connect-timeout 8 -r 0-0 -D - -o NUL $src 2>$null | Out-String) } catch { $hdrs = '' } finally { $ErrorActionPreference = $prevEap }
+    $m = [regex]::Match([string]$hdrs, '(?im)^content-range:\s*bytes\s+0-0/(\d+)')
+    if ($m.Success) { $total = [long]$m.Groups[1].Value }
+    if ($total -lt 100MB) { continue }
+    Say ("下载 OllamaSetup.exe（{0:N0} MB，8 段并发，源：{1}）..." -f ($total / 1MB), ($src -replace '^https?://([^/]+).*$', '$1'))
+    $segments = 8
+    $partsDir = Join-Path $env:TEMP 'ollama-parts'
+    New-Item -ItemType Directory -Force -Path $partsDir | Out-Null
+    $len = [long][math]::Floor($total / $segments)
+    $procs = @()
+    $partFiles = @()
+    for ($i = 0; $i -lt $segments; $i++) {
+      $s = [long]$i * $len
+      $e = if ($i -eq $segments - 1) { $total - 1 } else { [long](($i + 1) * $len - 1) }
+      $plen = $e - $s + 1
+      $pf = Join-Path $partsDir ("{0}.part" -f $i)
+      $partFiles += $pf
+      if ((Test-Path -LiteralPath $pf) -and ((Get-Item -LiteralPath $pf).Length -eq $plen)) { continue }
+      $arg = "-fsSL --connect-timeout 15 -m 3600 -r $s-$e -o `"$pf`" `"$src`""
+      $procs += Start-Process -FilePath 'curl.exe' -ArgumentList $arg -PassThru -WindowStyle Hidden
+    }
+    $lastReport = Get-Date
+    while (@($procs | Where-Object { -not $_.HasExited }).Count -gt 0) {
+      Start-Sleep -Seconds 3
+      if (((Get-Date) - $lastReport).TotalSeconds -ge 20) {
+        $lastReport = Get-Date
+        $sum = [long]0
+        foreach ($pf in $partFiles) { if (Test-Path -LiteralPath $pf) { $sum += (Get-Item -LiteralPath $pf).Length } }
+        Say ("  OllamaSetup.exe 已下载 {0:N0}/{1:N0} MB" -f ($sum / 1MB), ($total / 1MB))
+      }
+    }
+    $allOk = $true
+    for ($i = 0; $i -lt $segments; $i++) {
+      $plen = if ($i -eq $segments - 1) { $total - ([long]($segments - 1) * $len) } else { $len }
+      if (-not (Test-Path -LiteralPath $partFiles[$i])) { $allOk = $false; break }
+      if ((Get-Item -LiteralPath $partFiles[$i]).Length -ne $plen) { $allOk = $false; break }
+    }
+    if ($allOk) {
+      try {
+        $out = [IO.File]::Open($setup, [IO.FileMode]::Create, [IO.FileAccess]::Write)
+        foreach ($pf in $partFiles) {
+          $in = [IO.File]::OpenRead($pf)
+          try { $in.CopyTo($out) } finally { $in.Close() }
+        }
+        $out.Close()
+        if ((Test-Path -LiteralPath $setup) -and ((Get-Item -LiteralPath $setup).Length -eq $total)) {
+          $done = $true
+          Remove-Item -LiteralPath $partsDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+      } catch { Say "合并分片失败：$($_.Exception.Message)" }
+      if (-not $done) { Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue }
+    }
   }
-  if (-not $ok) { throw 'OllamaSetup.exe 下载失败' }
+  if (-not $done) {
+    Say '分段下载失败，改用单连接回退（官方源）...'
+    foreach ($u in $sources) {
+      try {
+        & curl.exe -fsSL --connect-timeout 15 -m 3600 -o $setup $u
+        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $setup) -and (Get-Item -LiteralPath $setup).Length -gt 100MB) { $done = $true; break }
+      } catch { }
+    }
+  }
+  if (-not $done) { throw 'OllamaSetup.exe 下载失败（CDN/官方源均失败）' }
   Say '运行 Ollama 静默安装（约 1~2 分钟）...'
   $p = Start-Process -FilePath $setup -ArgumentList '/SILENT', '/NORESTART' -PassThru -WindowStyle Hidden
-  $null = $p.WaitForExit(900000)
+  $null = $p.WaitForExit(1800000)
   Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue
 }
 if (-not (Find-Node)) {
