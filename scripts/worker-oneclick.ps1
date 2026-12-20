@@ -219,7 +219,7 @@ function Install-OllamaSetup {
         $sum = [long]0
         for ($i = 0; $i -lt $chunks; $i++) {
           $pf = Join-Path $partsDir ("{0:D3}.part" -f $i)
-          if (Test-Path -LiteralPath $pf) { $sum += (Get-Item -LiteralPath $pf).Length }
+          try { $sum += (New-Object System.IO.FileInfo($pf)).Length } catch { }
         }
         $dt = ((Get-Date) - $lastReport).TotalSeconds
         $spd = ($sum - $lastBytes) / 1MB / $dt
