@@ -338,7 +338,7 @@ $env:OLLAMA_MODELS = $models
 $env:OLLAMA_HOST = '127.0.0.1:11434'
 $env:OLLAMA_KEEP_ALIVE = '-1'
 $env:OLLAMA_FLASH_ATTENTION = '1'
-$env:OLLAMA_NUM_PARALLEL = '4'
+$env:OLLAMA_NUM_PARALLEL = '1'
 $env:OLLAMA_MAX_LOADED_MODELS = '1'
 $env:OLLAMA_KV_CACHE_TYPE = 'q8_0'
 $env:OLLAMA_LOAD_TIMEOUT = '30m'
@@ -349,14 +349,14 @@ if (-not $up) { Start-Process -FilePath $ollama -ArgumentList 'serve' -WindowSty
 $mf = Join-Path $env:TEMP ("dsh-worker-{0}.Modelfile" -f $cfg.model)
 $lines = @()
 foreach ($f in $profile.files) { $lines += ('FROM "' + (Join-Path $out ($f.dest -replace '/', '\')) + '"') }
-$lines += @('PARAMETER num_ctx 32768', 'PARAMETER num_thread 32', 'PARAMETER num_batch 512', 'PARAMETER temperature 0.7')
+$lines += @('PARAMETER num_ctx 65536', 'PARAMETER num_thread 32', 'PARAMETER num_batch 512', 'PARAMETER temperature 0.7')
 [IO.File]::WriteAllText($mf, ($lines -join "`r`n") + "`r`n", (New-Object Text.UTF8Encoding($false)))
 Say "导入 Ollama 模型标签 $($cfg.model)..."
 & $ollama create $cfg.model -f $mf
 Remove-Item $mf -Force -ErrorAction SilentlyContinue
 # 安装完成立即预热到 GPU/显存并永久驻留（随后开机守护也会再次确保预热）。
 try {
-  $warmBody = @{ model = [string]$cfg.model; messages = @(@{ role = 'user'; content = 'hi' }); stream = $false; think = $false; keep_alive = -1; options = @{ num_predict = 1; num_ctx = 32768; num_batch = 512; num_thread = 32 } } | ConvertTo-Json -Depth 8 -Compress
+  $warmBody = @{ model = [string]$cfg.model; messages = @(@{ role = 'user'; content = 'hi' }); stream = $false; think = $false; keep_alive = -1; options = @{ num_predict = 1; num_ctx = 65536; num_batch = 512; num_thread = 32 } } | ConvertTo-Json -Depth 8 -Compress
   $t0 = Get-Date
   $warm = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:11434/api/chat' -ContentType 'application/json' -Body $warmBody -TimeoutSec 300
   Say ("模型预热完成并常驻显存：{0}，耗时 {1:N1}s" -f $cfg.model, ((Get-Date) - $t0).TotalSeconds)
