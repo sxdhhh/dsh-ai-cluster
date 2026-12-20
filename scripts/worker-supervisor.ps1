@@ -26,14 +26,14 @@ if ($isImage) {
 # ---------------- Ollama LLM ----------------
 $modelsDir = [string]$cfg.ollamaModels; if (-not $modelsDir) { $modelsDir = Join-Path $out 'ollama-models' }
 $env:OLLAMA_MODELS = $modelsDir; $env:OLLAMA_HOST = '127.0.0.1:11434'
-$env:OLLAMA_KEEP_ALIVE = '-1'; $env:OLLAMA_FLASH_ATTENTION = '1'; $env:OLLAMA_NUM_PARALLEL = '4'
+$env:OLLAMA_KEEP_ALIVE = '-1'; $env:OLLAMA_FLASH_ATTENTION = '1'; $env:OLLAMA_NUM_PARALLEL = '1'
 $env:OLLAMA_MAX_LOADED_MODELS = '1'; $env:OLLAMA_KV_CACHE_TYPE = 'q8_0'; $env:OLLAMA_LOAD_TIMEOUT = '30m'
 $env:OLLAMA_URL = 'http://127.0.0.1:11434'
 $ollama = Join-Path $env:LOCALAPPDATA 'Programs\Ollama\ollama.exe'
 if (-not (Test-Path -LiteralPath $ollama)) { $ollama = 'C:\Program Files\Ollama\ollama.exe' }
 $warmBody = @{
   model = [string]$cfg.model; messages = @(@{ role = 'user'; content = 'hi' }); stream = $false; think = $false; keep_alive = -1
-  options = @{ num_predict = 1; num_ctx = 32768; num_batch = 512; num_thread = 32 }
+  options = @{ num_predict = 1; num_ctx = 65536; num_batch = 512; num_thread = 32 }
 } | ConvertTo-Json -Depth 8 -Compress
 Log "llm supervisor start model=$($cfg.model) models=$modelsDir"
 while ($true) {
