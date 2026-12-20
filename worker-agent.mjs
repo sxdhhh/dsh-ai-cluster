@@ -67,7 +67,7 @@ async function ensureImageServer() {
   log('starting persistent sd-server + eager-load ...');
   imageServerChild = spawn(bin, args, { cwd: path.dirname(bin), windowsHide: true, stdio: 'ignore' });
   imageServerChild.on('exit', (code) => { log('sd-server exited', code); imageServerChild = null; });
-  const deadline = Date.now() + 90000;
+  const deadline = Date.now() + 60000;
   while (Date.now() < deadline) { if (await imageServerReady(1000)) break; await sleep(300); }
   if (!await imageServerReady(3000)) { log('sd-server not ready in time'); return false; }
   const t0 = Date.now();
@@ -80,12 +80,14 @@ async function ensureImageServer() {
 }
 async function runImageJob(job) {
   try {
+    // 生图前先做健康检查：sd-server 掉线/挂起就（重新）拉起，避免直接 fetch 卡满超时
+    try { await ensureImageServer(); } catch (e) { log('ensureImageServer failed:', e.message); }
     const req = JSON.parse(Buffer.from(job.body || '', 'base64').toString('utf8') || '{}');
     const [w, h] = String(req.size || '1024x1024').toLowerCase().split('x').map((n) => Math.max(256, Math.min(1536, parseInt(n, 10) || 1024)));
     const width = w, height = h;
     try {
       const payload = { prompt: String(req.prompt || ''), negative_prompt: String(req.negative_prompt || ''), steps: Number(req.steps || 8), cfg_scale: 1.0, width, height, sampler_name: 'Euler', seed: Number.isFinite(Number(req.seed)) && Number(req.seed) >= 0 ? Number(req.seed) : -1, n_iter: 1, batch_size: 1 };
-      const r = await fetch(`${IMAGE_SERVER}/sdapi/v1/txt2img`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(Math.max(30000, Number(req.timeoutMs) || 300000)) });
+      const r = await fetch(`${IMAGE_SERVER}/sdapi/v1/txt2img`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(Math.max(30000, Math.min(120000, Number(req.timeoutMs) || 120000))) });
       if (!r.ok) throw new Error(`sd-server HTTP ${r.status}`);
       const out = await r.json(); const b64 = Array.isArray(out.images) ? out.images[0] : '';
       if (!b64) throw new Error('sd-server returned no image');
@@ -104,7 +106,7 @@ async function runImageJob(job) {
       const child = spawn(bin, args, { cwd: path.join(IMAGE_DIR, 'bin'), windowsHide: true });
       let tail = ''; const keep = (c) => { tail = (tail + c.toString()).slice(-1200); };
       child.stdout.on('data', keep); child.stderr.on('data', keep);
-      const timer = setTimeout(() => { try { child.kill(); } catch {} reject(new Error('sd-cli timeout')); }, Math.max(30000, Number(req.timeoutMs) || 300000));
+      const timer = setTimeout(() => { try { child.kill(); } catch {} reject(new Error('sd-cli timeout')); }, Math.max(30000, Math.min(180000, Number(req.timeoutMs) || 180000)));
       child.on('error', (e) => { clearTimeout(timer); reject(e); });
       child.on('close', (code) => { clearTimeout(timer); if (code === 0) resolve(); else reject(new Error(`sd-cli exit ${code} ${tail.slice(-240)}`)); });
     });
