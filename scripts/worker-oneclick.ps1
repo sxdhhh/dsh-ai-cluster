@@ -114,8 +114,30 @@ function Install-NodePortable {
     }
   } catch { }
 }
+function Find-Proxy {
+  # 自动检测本机 mihomo/Sparkle 代理（DSH_OLLAMA_PROXY 可手动指定）；用小请求验证真的能出去
+  $cands = New-Object System.Collections.Generic.List[string]
+  if ($env:DSH_OLLAMA_PROXY) { $cands.Add([string]$env:DSH_OLLAMA_PROXY) }
+  $hasMihomo = [bool](Get-Process -Name 'mihomo','clash','clash-meta','verge-mihomo','mihomo-party' -ErrorAction SilentlyContinue)
+  $ports = if ($hasMihomo) { @(7890, 7891, 7897, 10809, 10808, 1080, 2080) } else { @(7890, 7897, 10809, 1080) }
+  foreach ($p in $ports) { $cands.Add("http://127.0.0.1:$p") }
+  $seen = @{}
+  $probeUrl = 'https://cdn.akaere.online/https://github.com/ollama/ollama/releases/latest/download/OllamaSetup.exe'
+  foreach ($c in $cands) {
+    $c = ([string]$c).Trim()
+    if (-not $c) { continue }
+    if ($c -notmatch '^https?://') { $c = 'http://' + $c }
+    if ($seen.ContainsKey($c)) { continue }
+    $seen[$c] = $true
+    $code = ''
+    $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { $code = (& curl.exe -x $c -s -m 10 --connect-timeout 4 -r 0-0 -o NUL -w '%{http_code}' $probeUrl 2>$null | Out-String).Trim() } catch { $code = '' } finally { $ErrorActionPreference = $prevEap }
+    if ($code -eq '206' -or $code -eq '200') { return $c }
+  }
+  return $null
+}
 function Install-OllamaSetup {
-  # 不依赖 winget：分段并发下载官方 OllamaSetup.exe（cdn.akaere.online 优先，支持 Range 时 8 段），校验总大小后静默安装
+  # 不依赖 winget：自动检测本机 mihomo 并挂代理（没有则直连）；cdn.akaere.online 优先，支持 Range 时 32 段并发 + 断点续传 + 总大小校验
   $setup = Join-Path $env:TEMP 'OllamaSetup.exe'
   $sources = @(
     'https://cdn.akaere.online/https://github.com/ollama/ollama/releases/latest/download/OllamaSetup.exe',
@@ -124,18 +146,25 @@ function Install-OllamaSetup {
     'https://gh-proxy.com/https://github.com/ollama/ollama/releases/latest/download/OllamaSetup.exe'
   )
   if (Test-Path -LiteralPath $setup) { Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue }
+  $proxy = Find-Proxy
+  if ($proxy) { Say "检测到本机代理 $proxy，Ollama 下载走代理（32 段并发）..." } else { Say '未检测到可用本机 mihomo 代理，直连下载（32 段并发）...' }
+  $segments = 32
   $done = $false
   foreach ($src in $sources) {
     if ($done) { break }
     $total = 0
     $hdrs = ''
+    $pArgs = @('-s', '-L', '-m', '20', '--connect-timeout', '8', '-r', '0-0', '-D', '-', '-o', 'NUL')
+    if ($proxy) { $pArgs = @('-x', $proxy) + $pArgs }
+    $pArgs += $src
     $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    try { $hdrs = (& curl.exe -s -L -m 20 --connect-timeout 8 -r 0-0 -D - -o NUL $src 2>$null | Out-String) } catch { $hdrs = '' } finally { $ErrorActionPreference = $prevEap }
+    try { $hdrs = (& curl.exe @pArgs 2>$null | Out-String) } catch { $hdrs = '' } finally { $ErrorActionPreference = $prevEap }
     $m = [regex]::Match([string]$hdrs, '(?im)^content-range:\s*bytes\s+0-0/(\d+)')
     if ($m.Success) { $total = [long]$m.Groups[1].Value }
     if ($total -lt 100MB) { continue }
-    Say ("下载 OllamaSetup.exe（{0:N0} MB，8 段并发，源：{1}）..." -f ($total / 1MB), ($src -replace '^https?://([^/]+).*$', '$1'))
-    $segments = 8
+    $hostName = $src -replace '^https?://([^/]+).*$', '$1'
+    $via = if ($proxy) { '经代理 ' + $proxy } else { '直连' }
+    Say ("下载 OllamaSetup.exe（{0:N0} MB，{1} 段并发，{2}，源：{3}）..." -f ($total / 1MB), $segments, $via, $hostName)
     $partsDir = Join-Path $env:TEMP 'ollama-parts'
     New-Item -ItemType Directory -Force -Path $partsDir | Out-Null
     $len = [long][math]::Floor($total / $segments)
@@ -148,7 +177,9 @@ function Install-OllamaSetup {
       $pf = Join-Path $partsDir ("{0}.part" -f $i)
       $partFiles += $pf
       if ((Test-Path -LiteralPath $pf) -and ((Get-Item -LiteralPath $pf).Length -eq $plen)) { continue }
-      $arg = "-fsSL --connect-timeout 15 -m 3600 -r $s-$e -o `"$pf`" `"$src`""
+      $arg = "-fsSL --connect-timeout 15 --retry 2 --retry-delay 2 -m 3600 -r $s-$e -o `"$pf`""
+      if ($proxy) { $arg += " -x `"$proxy`"" }
+      $arg += " `"$src`""
       $procs += Start-Process -FilePath 'curl.exe' -ArgumentList $arg -PassThru -WindowStyle Hidden
     }
     $lastReport = Get-Date
@@ -184,12 +215,22 @@ function Install-OllamaSetup {
     }
   }
   if (-not $done) {
-    Say '分段下载失败，改用单连接回退（官方源）...'
+    Say '分段下载失败，改用单连接回退（代理/直连依次尝试）...'
     foreach ($u in $sources) {
-      try {
-        & curl.exe -fsSL --connect-timeout 15 -m 3600 -o $setup $u
+      if ($done) { break }
+      $tries = @()
+      if ($proxy) { $tries += $proxy }
+      $tries += ''
+      foreach ($px in $tries) {
+        if ($done) { break }
+        $fArgs = @('-fsSL', '--connect-timeout', '15', '-m', '3600', '-o', $setup)
+        if ($px) { $fArgs += @('-x', $px) }
+        $fArgs += $u
+        $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try { & curl.exe @fArgs 2>$null } catch { } finally { $ErrorActionPreference = $prevEap }
         if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $setup) -and (Get-Item -LiteralPath $setup).Length -gt 100MB) { $done = $true; break }
-      } catch { }
+        if (Test-Path -LiteralPath $setup) { Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue }
+      }
     }
   }
   if (-not $done) { throw 'OllamaSetup.exe 下载失败（CDN/官方源均失败）' }
