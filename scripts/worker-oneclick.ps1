@@ -137,7 +137,8 @@ function Find-Proxy {
   return $null
 }
 function Install-OllamaSetup {
-  # 不依赖 winget：自动检测本机 mihomo 并挂代理（没有则直连）；cdn.akaere.online 优先，支持 Range 时 32 段并发 + 断点续传 + 总大小校验
+  # 不依赖 winget：自动检测本机 mihomo 代理；32 并发 worker 池 + 96 块动态调度（慢块 30 秒低于 4KB/s 自动中止并重试），
+  # cdn.akaere.online 优先，支持 Range 时断点续传 + 总大小校验；失败回退单连接（代理/直连依次）
   $setup = Join-Path $env:TEMP 'OllamaSetup.exe'
   $sources = @(
     'https://cdn.akaere.online/https://github.com/ollama/ollama/releases/latest/download/OllamaSetup.exe',
@@ -147,8 +148,9 @@ function Install-OllamaSetup {
   )
   if (Test-Path -LiteralPath $setup) { Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue }
   $proxy = Find-Proxy
-  if ($proxy) { Say "检测到本机代理 $proxy，Ollama 下载走代理（32 段并发）..." } else { Say '未检测到可用本机 mihomo 代理，直连下载（32 段并发）...' }
-  $segments = 32
+  if ($proxy) { Say "检测到本机代理 $proxy，Ollama 下载走代理（32 并发）..." } else { Say '未检测到可用本机 mihomo 代理，直连下载（32 并发）...' }
+  $workers = 32
+  $chunks = 96
   $done = $false
   foreach ($src in $sources) {
     if ($done) { break }
@@ -164,45 +166,84 @@ function Install-OllamaSetup {
     if ($total -lt 100MB) { continue }
     $hostName = $src -replace '^https?://([^/]+).*$', '$1'
     $via = if ($proxy) { '经代理 ' + $proxy } else { '直连' }
-    Say ("下载 OllamaSetup.exe（{0:N0} MB，{1} 段并发，{2}，源：{3}）..." -f ($total / 1MB), $segments, $via, $hostName)
+    Say ("下载 OllamaSetup.exe（{0:N0} MB，{1} 并发 / {2} 块动态调度，{3}，源：{4}）..." -f ($total / 1MB), $workers, $chunks, $via, $hostName)
     $partsDir = Join-Path $env:TEMP 'ollama-parts'
     New-Item -ItemType Directory -Force -Path $partsDir | Out-Null
-    $len = [long][math]::Floor($total / $segments)
-    $procs = @()
-    $partFiles = @()
-    for ($i = 0; $i -lt $segments; $i++) {
+    $len = [long][math]::Floor($total / $chunks)
+    $lens = @()
+    $pending = New-Object System.Collections.Queue
+    $attempts = @{}
+    $completeBytes = [long]0
+    for ($i = 0; $i -lt $chunks; $i++) {
       $s = [long]$i * $len
-      $e = if ($i -eq $segments - 1) { $total - 1 } else { [long](($i + 1) * $len - 1) }
+      $e = if ($i -eq $chunks - 1) { $total - 1 } else { [long](($i + 1) * $len - 1) }
       $plen = $e - $s + 1
-      $pf = Join-Path $partsDir ("{0}.part" -f $i)
-      $partFiles += $pf
-      if ((Test-Path -LiteralPath $pf) -and ((Get-Item -LiteralPath $pf).Length -eq $plen)) { continue }
-      $arg = "-fsSL --connect-timeout 15 --retry 2 --retry-delay 2 -m 3600 -r $s-$e -o `"$pf`""
-      if ($proxy) { $arg += " -x `"$proxy`"" }
-      $arg += " `"$src`""
-      $procs += Start-Process -FilePath 'curl.exe' -ArgumentList $arg -PassThru -WindowStyle Hidden
+      $lens += $plen
+      $pf = Join-Path $partsDir ("{0:D3}.part" -f $i)
+      if ((Test-Path -LiteralPath $pf) -and ((Get-Item -LiteralPath $pf).Length -eq $plen)) { $completeBytes += $plen; continue }
+      $attempts[$i] = 0
+      $pending.Enqueue($i)
     }
+    $active = @{}
+    $failed = $false
     $lastReport = Get-Date
-    while (@($procs | Where-Object { -not $_.HasExited }).Count -gt 0) {
-      Start-Sleep -Seconds 3
-      if (((Get-Date) - $lastReport).TotalSeconds -ge 20) {
-        $lastReport = Get-Date
+    $lastBytes = $completeBytes
+    while ($pending.Count -gt 0 -or $active.Count -gt 0) {
+      while ($active.Count -lt $workers -and $pending.Count -gt 0) {
+        $i = $pending.Dequeue()
+        $s = [long]$i * $len
+        $e = if ($i -eq $chunks - 1) { $total - 1 } else { [long](($i + 1) * $len - 1) }
+        $pf = Join-Path $partsDir ("{0:D3}.part" -f $i)
+        if (Test-Path -LiteralPath $pf) { Remove-Item -LiteralPath $pf -Force -ErrorAction SilentlyContinue }
+        $arg = "-fsSL --connect-timeout 15 -m 3600 --speed-limit 4096 --speed-time 30 -r $s-$e -o `"$pf`""
+        if ($proxy) { $arg += " -x `"$proxy`"" }
+        $arg += " `"$src`""
+        $p = Start-Process -FilePath 'curl.exe' -ArgumentList $arg -PassThru -WindowStyle Hidden
+        $active[$i] = $p
+      }
+      Start-Sleep -Milliseconds 250
+      foreach ($i in @($active.Keys)) {
+        $p = $active[$i]
+        if (-not $p.HasExited) { continue }
+        $active.Remove($i)
+        $pf = Join-Path $partsDir ("{0:D3}.part" -f $i)
+        $okPart = (Test-Path -LiteralPath $pf) -and ((Get-Item -LiteralPath $pf).Length -eq $lens[$i])
+        if ($okPart) { $completeBytes += $lens[$i] }
+        else {
+          $attempts[$i] = [int]$attempts[$i] + 1
+          if ($attempts[$i] -lt 4) { $pending.Enqueue($i) } else { $failed = $true }
+        }
+      }
+      if ($failed) { break }
+      if (((Get-Date) - $lastReport).TotalSeconds -ge 10) {
         $sum = [long]0
-        foreach ($pf in $partFiles) { if (Test-Path -LiteralPath $pf) { $sum += (Get-Item -LiteralPath $pf).Length } }
-        Say ("  OllamaSetup.exe 已下载 {0:N0}/{1:N0} MB" -f ($sum / 1MB), ($total / 1MB))
+        for ($i = 0; $i -lt $chunks; $i++) {
+          $pf = Join-Path $partsDir ("{0:D3}.part" -f $i)
+          if (Test-Path -LiteralPath $pf) { $sum += (Get-Item -LiteralPath $pf).Length }
+        }
+        $dt = ((Get-Date) - $lastReport).TotalSeconds
+        $spd = ($sum - $lastBytes) / 1MB / $dt
+        $errs = @($attempts.Keys | Where-Object { $attempts[$_] -gt 0 }).Count
+        Say ("  OllamaSetup.exe 已下载 {0:N0}/{1:N0} MB，速度 {2:N1} MB/s，进行中 {3}，待下 {4}，重试块 {5}" -f ($sum / 1MB), ($total / 1MB), $spd, $active.Count, $pending.Count, $errs)
+        $lastReport = Get-Date
+        $lastBytes = $sum
       }
     }
+    if ($failed) {
+      Say '  该源分段多次失败，换下一个源...'
+      continue
+    }
     $allOk = $true
-    for ($i = 0; $i -lt $segments; $i++) {
-      $plen = if ($i -eq $segments - 1) { $total - ([long]($segments - 1) * $len) } else { $len }
-      if (-not (Test-Path -LiteralPath $partFiles[$i])) { $allOk = $false; break }
-      if ((Get-Item -LiteralPath $partFiles[$i]).Length -ne $plen) { $allOk = $false; break }
+    for ($i = 0; $i -lt $chunks; $i++) {
+      $pf = Join-Path $partsDir ("{0:D3}.part" -f $i)
+      if (-not (Test-Path -LiteralPath $pf)) { $allOk = $false; break }
+      if ((Get-Item -LiteralPath $pf).Length -ne $lens[$i]) { $allOk = $false; break }
     }
     if ($allOk) {
       try {
         $out = [IO.File]::Open($setup, [IO.FileMode]::Create, [IO.FileAccess]::Write)
-        foreach ($pf in $partFiles) {
-          $in = [IO.File]::OpenRead($pf)
+        for ($i = 0; $i -lt $chunks; $i++) {
+          $in = [IO.File]::OpenRead((Join-Path $partsDir ("{0:D3}.part" -f $i)))
           try { $in.CopyTo($out) } finally { $in.Close() }
         }
         $out.Close()
