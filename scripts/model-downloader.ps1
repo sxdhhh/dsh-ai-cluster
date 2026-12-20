@@ -144,6 +144,7 @@ function Get-FileParallel($File) {
   $running = New-Object System.Collections.ArrayList
   $failures = 0
   $lastReport = Get-Date
+  $lastGot = [long]$already
   $errDir = Join-Path $workDir 'logs'
   New-Item -ItemType Directory -Force -Path $errDir | Out-Null
   while ($tasks.Count -gt 0 -or $running.Count -gt 0) {
@@ -176,17 +177,22 @@ function Get-FileParallel($File) {
       } else { $failures++; Write-Line ("  分片 {0} 最终失败：{1}" -f $t.Index,$why) 'Red' }
     }
     $now = Get-Date
-    if (($now - $lastReport).TotalSeconds -ge 8) {
-      $lastReport = $now
+    if (($now - $lastReport).TotalSeconds -ge 4) {
+      # 注意：文件仍被 curl 写入时，Get-ChildItem 目录枚举的 Length 可能是 0/旧值；这里逐个用 FileInfo 重新取实时大小
       [long]$got = $already
       foreach ($p in @(Get-ChildItem -LiteralPath $workDir -Filter '*.part' -ErrorAction SilentlyContinue)) {
-        if ($p.Length -gt 0) { $got += $p.Length }
+        $live = 0
+        try { $live = (New-Object System.IO.FileInfo($p.FullName)).Length } catch { $live = 0 }
+        if ($live -gt 0) { $got += $live }
       }
+      $dt = ($now - $lastReport).TotalSeconds
+      if ($dt -lt 0.001) { $dt = 0.001 }
       $pct = [math]::Round(100.0 * [Math]::Min($got,$size) / $size,1)
-      $rate = if ($sw.Elapsed.TotalSeconds -gt 0) { ($got - $already) / $sw.Elapsed.TotalSeconds / 1MB } else { 0 }
-      Write-Line ("  进度 {0:N1}%  {1:N1} MB/s  活动连接 {2}/{3}" -f $pct,$rate,$running.Count,$partCount)
-    }
-    if ($failures -gt 0) { throw "下载失败：$($File.dest) 有 $failures 个分片超过重试次数" }
+      $rate = (($got - $lastGot) / $dt) / 1MB
+      $lastReport = $now
+      $lastGot = $got
+      Write-Line ("  进度 {0:N1}%  {1:N1} MB/s（已下 {2:N0}/{3:N0} MB）  活动连接 {4}/{5}" -f $pct,$rate,($got/1MB),($size/1MB),$running.Count,$partCount)
+    }    if ($failures -gt 0) { throw "下载失败：$($File.dest) 有 $failures 个分片超过重试次数" }
   }
   # 段大小逐一核对后合并
   $parts = @(Get-ChildItem -LiteralPath $workDir -Filter '*.part' -ErrorAction SilentlyContinue | Sort-Object Name)
