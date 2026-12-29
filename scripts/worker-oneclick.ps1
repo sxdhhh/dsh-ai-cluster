@@ -93,7 +93,7 @@ function Install-NodePortable {
   $ok = $false
   foreach ($u in $urls) {
     try {
-      & curl.exe -fsSL --connect-timeout 15 -m 900 -o $zip $u
+      & curl.exe --ssl-no-revoke -fsSL --connect-timeout 15 -m 900 -o $zip $u
       if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $zip) -and (Get-Item -LiteralPath $zip).Length -gt 10MB) { $ok = $true; break }
     } catch { }
   }
@@ -132,7 +132,7 @@ function Find-Proxy {
     $seen[$c] = $true
     $code = ''
     $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    try { $code = (& curl.exe -x $c -s -m 10 --connect-timeout 4 -r 0-0 -o NUL -w '%{http_code}' $probeUrl 2>$null | Out-String).Trim() } catch { $code = '' } finally { $ErrorActionPreference = $prevEap }
+    try { $code = (& curl.exe --ssl-no-revoke -x $c -s -m 10 --connect-timeout 4 -r 0-0 -o NUL -w '%{http_code}' $probeUrl 2>$null | Out-String).Trim() } catch { $code = '' } finally { $ErrorActionPreference = $prevEap }
     if ($code -eq '206' -or $code -eq '200') { return $c }
   }
   return $null
@@ -157,7 +157,7 @@ function Install-OllamaSetup {
     if ($done) { break }
     $total = 0
     $hdrs = ''
-    $pArgs = @('-s', '-L', '-m', '20', '--connect-timeout', '8', '-r', '0-0', '-D', '-', '-o', 'NUL')
+    $pArgs = @('--ssl-no-revoke', '-s', '-L', '-m', '20', '--connect-timeout', '8', '-r', '0-0', '-D', '-', '-o', 'NUL')
     if ($proxy) { $pArgs = @('-x', $proxy) + $pArgs }
     $pArgs += $src
     $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
@@ -196,7 +196,7 @@ function Install-OllamaSetup {
         $e = if ($i -eq $chunks - 1) { $total - 1 } else { [long](($i + 1) * $len - 1) }
         $pf = Join-Path $partsDir ("{0:D3}.part" -f $i)
         if (Test-Path -LiteralPath $pf) { Remove-Item -LiteralPath $pf -Force -ErrorAction SilentlyContinue }
-        $arg = "-fsSL --connect-timeout 15 -m 3600 --speed-limit 4096 --speed-time 30 -r $s-$e -o `"$pf`""
+        $arg = "--ssl-no-revoke -fsSL --connect-timeout 15 -m 3600 --speed-limit 4096 --speed-time 30 -r $s-$e -o `"$pf`""
         if ($proxy) { $arg += " -x `"$proxy`"" }
         $arg += " `"$src`""
         $p = Start-Process -FilePath 'curl.exe' -ArgumentList $arg -PassThru -WindowStyle Hidden
@@ -265,7 +265,7 @@ function Install-OllamaSetup {
       $tries += ''
       foreach ($px in $tries) {
         if ($done) { break }
-        $fArgs = @('-fsSL', '--connect-timeout', '15', '-m', '3600', '-o', $setup)
+        $fArgs = @('--ssl-no-revoke', '-fsSL', '--connect-timeout', '15', '-m', '3600', '-o', $setup)
         if ($px) { $fArgs += @('-x', $px) }
         $fArgs += $u
         $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
@@ -340,7 +340,7 @@ function Get-RangeFile([string]$Name, [string]$Url, [string]$Dest, [long]$Expect
     $code = ''
     $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     try {
-      $pa = @('-s','-L','-m','20','--connect-timeout','8','-r','0-0','-o','NUL','-w','%{http_code}')
+      $pa = @('--ssl-no-revoke','-s','-L','-m','20','--connect-timeout','8','-r','0-0','-o','NUL','-w','%{http_code}')
       if ($proxy) { $pa = @('-x',$proxy) + $pa }
       $pa += $src
       $code = (& curl.exe @pa 2>$null | Out-String).Trim()
@@ -374,7 +374,7 @@ function Get-RangeFile([string]$Name, [string]$Url, [string]$Dest, [long]$Expect
         $e = $s + $lens[$i] - 1
         $pf = Join-Path $partsDir ("{0:D3}.part" -f $i)
         if (Test-Path -LiteralPath $pf) { Remove-Item -LiteralPath $pf -Force -ErrorAction SilentlyContinue }
-        $arg = "-fsSL --connect-timeout 15 --retry 2 --retry-delay 2 -m 3600 --speed-limit 4096 --speed-time 30 -r $s-$e -o `"$pf`""
+        $arg = "--ssl-no-revoke -fsSL --connect-timeout 15 --retry 2 --retry-delay 2 -m 3600 --speed-limit 4096 --speed-time 30 -r $s-$e -o `"$pf`""
         if ($proxy) { $arg += " -x `"$proxy`"" }
         $arg += " `"$src`""
         $active[$i] = Start-Process -FilePath 'curl.exe' -ArgumentList $arg -PassThru -WindowStyle Hidden
@@ -439,7 +439,7 @@ function Get-RangeFile([string]$Name, [string]$Url, [string]$Dest, [long]$Expect
       $tries = @(); if ($proxy) { $tries += $proxy }; $tries += ''
       foreach ($px in $tries) {
         if ($done) { break }
-        $fa = @('-fsSL','--connect-timeout','15','-m','3600','-o',$Dest)
+        $fa = @('--ssl-no-revoke','-fsSL','--connect-timeout','15','-m','3600','-o',$Dest)
         if ($px) { $fa += @('-x',$px) }
         $fa += $src
         $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
