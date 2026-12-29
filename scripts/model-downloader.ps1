@@ -60,7 +60,7 @@ function Get-Url($File, [string]$Base) {
 function Get-ProbeMBps([string]$Url, [int]$Seconds = 8) {
   $oldEap = $ErrorActionPreference
   $ErrorActionPreference = 'Continue'
-  $pargs = @('-sS','-L','-m',"$Seconds",'-r','0-16777215','-o','NUL','-w','%{speed_download}')
+  $pargs = @('--ssl-no-revoke','-sS','-L','-m',"$Seconds",'-r','0-16777215','-o','NUL','-w','%{speed_download}')
   if ($proxyUrl) { $pargs += @('-x', $proxyUrl) }
   try { $out = (& $curl @pargs $Url 2>$null | Out-String).Trim() } catch { $out = '' } finally { $ErrorActionPreference = $oldEap }
   $num = 0.0
@@ -153,7 +153,7 @@ function Get-FileParallel($File) {
       $errFile = Join-Path $errDir ("{0:D3}.err.log" -f $t.Index)
       $outFile = Join-Path $errDir ("{0:D3}.out.log" -f $t.Index)
       Remove-Item $errFile, $outFile -Force -ErrorAction SilentlyContinue
-      $argLine = "--silent --show-error --location --fail --retry 3 --retry-delay 2 --connect-timeout 25 --max-time 1800 --range $($t.Start)-$($t.End) --output `"$($t.Path)`""
+      $argLine = "--ssl-no-revoke --silent --show-error --location --fail --retry 3 --retry-delay 2 --connect-timeout 25 --max-time 1800 --range $($t.Start)-$($t.End) --output `"$($t.Path)`""
       if ($proxyUrl) { $argLine = "--proxy `"$proxyUrl`" " + $argLine }
       $argLine += " `"$url`""
       $t.Proc = Start-Process -FilePath $curl -ArgumentList $argLine -PassThru -WindowStyle Hidden -RedirectStandardError $errFile -RedirectStandardOutput $outFile
