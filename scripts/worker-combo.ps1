@@ -17,10 +17,10 @@ param(
   [int]$ProxyWaitMs = 900000
 )
 $ErrorActionPreference = 'Stop'
+function Say([string]$m) { Write-Host ("[{0}] {1}" -f (Get-Date -Format HH:mm:ss), $m) -ForegroundColor Cyan }
 $Root = Split-Path -Parent $PSScriptRoot
 if (-not $ConfigFile) { $ConfigFile = Join-Path $Root 'worker-config.json' }
 if (-not $OutputDir) { $OutputDir = 'C:\dsh-cluster' }
-function Say([string]$m) { Write-Host ("[{0}] {1}" -f (Get-Date -Format HH:mm:ss), $m) -ForegroundColor Cyan }
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { throw '请用管理员运行 worker-combo.bat' }
 
@@ -51,17 +51,22 @@ Say "聚合部署：中心 $($cfg.centerUrl)，节点 $($cfg.nodeName)，LLM=$ll
 # 1) 从 worker-oneclick.ps1 提取公用函数（代理/下载/Node/Ollama），不执行它的参数/配置逻辑
 $oneclick = Join-Path $PSScriptRoot 'worker-oneclick.ps1'
 $ocText = [IO.File]::ReadAllText($oneclick, [Text.Encoding]::UTF8)
-function Get-OneClickFunction([string]$name) {
-  $start = $ocText.IndexOf("function $name(")
-  if ($start -lt 0) { $start = $ocText.IndexOf("function $name {") }
-  if ($start -lt 0) { throw "worker-oneclick.ps1 缺少函数 $name" }
-  $next = $ocText.IndexOf("function ", $start + 8)
-  if ($next -lt 0) { $next = $ocText.Length }
-  return $ocText.Substring($start, $next - $start)
+# 用词边界正则找每个函数的起点（避免 "function X" 被前缀误匹配），取到下一个 "function " 之前
+$fnNames = 'Find-Proxy', 'Find-Node', 'Install-NodePortable', 'Find-Ollama', 'Install-OllamaSetup', 'Get-RangeFile'
+$allStarts = @()
+foreach ($mm in [regex]::Matches($ocText, "(?m)^\s*function\s+([A-Za-z0-9_\-]+)\s*[\{\(]")) { $allStarts += [pscustomobject]@{ Name = $mm.Groups[1].Value; Index = $mm.Index } }
+$allStarts = $allStarts | Sort-Object Index
+foreach ($name2 in $fnNames) {
+  $mk = $allStarts | Where-Object { $_.Name -eq $name2 } | Select-Object -First 1
+  if (-not $mk) { throw "worker-oneclick.ps1 缺少函数 $name2" }
+  $next = $allStarts | Where-Object { $_.Index -gt $mk.Index } | Select-Object -First 1
+  $end = if ($next) { $next.Index } else { $ocText.Length }
+  $body = $ocText.Substring($mk.Index, $end - $mk.Index)
+  if ($body.Length -lt 20) { throw "函数 $($mk.Name) 提取为空" }
+  Invoke-Expression $body
+  if (-not (Get-Command $mk.Name -ErrorAction SilentlyContinue)) { throw "函数 $($mk.Name) 未能加载" }
 }
-foreach ($fn in 'Find-Proxy', 'Find-Node', 'Find-Ollama', 'Install-OllamaSetup', 'Get-RangeFile') {
-  Invoke-Expression (Get-OneClickFunction $fn)
-}
+Say "公用函数已加载：$($fnNames -join ', ')"
 
 
 # 2) Node（生图 / Agent 需要 Node 18+）
