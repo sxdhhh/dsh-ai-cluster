@@ -54,16 +54,21 @@ $ocText = [IO.File]::ReadAllText($oneclick, [Text.Encoding]::UTF8)
 # 用词边界正则找每个函数的起点（避免 "function X" 被前缀误匹配），取到下一个 "function " 之前
 $fnNames = 'Find-Proxy', 'Find-Node', 'Install-NodePortable', 'Find-Ollama', 'Install-OllamaSetup', 'Get-RangeFile'
 $allStarts = @()
-foreach ($mm in [regex]::Matches($ocText, "(?m)^\s*function\s+([A-Za-z0-9_\-]+)\s*[\{\(]")) { $allStarts += [pscustomobject]@{ Name = $mm.Groups[1].Value; Index = $mm.Index } }
+foreach ($mm in [regex]::Matches($ocText, "(?m)^[ \t]*function[ \t]+([A-Za-z0-9_\-]+)[ \t]*[\{\(]")) { $allStarts += [pscustomobject]@{ Name = $mm.Groups[1].Value; Index = $mm.Index } }
 $allStarts = $allStarts | Sort-Object Index
-foreach ($name2 in $fnNames) {
-  $mk = $allStarts | Where-Object { $_.Name -eq $name2 } | Select-Object -First 1
-  if (-not $mk) { throw "worker-oneclick.ps1 缺少函数 $name2" }
+# 用 PowerShell 自己的 AST 切函数体（Extent 精确到函数块结尾），不靠下一个 function 猜——最后一个函数后面是脚本主体代码
+foreach ($mk in ($allStarts | Where-Object { $fnNames -contains $_.Name })) {
   $next = $allStarts | Where-Object { $_.Index -gt $mk.Index } | Select-Object -First 1
-  $end = if ($next) { $next.Index } else { $ocText.Length }
-  $body = $ocText.Substring($mk.Index, $end - $mk.Index)
-  if ($body.Length -lt 20) { throw "函数 $($mk.Name) 提取为空" }
-  Invoke-Expression $body
+  # 块状：找出这个函数对应的 AST（按起点匹配）；若 AST 不可得则保守截到末尾 '}' 行
+  $ast = $null; $astErr = $null
+  try { $ast = [System.Management.Automation.Language.Parser]::ParseInput($ocText, [ref]$null, [ref]$astErr) } catch { $ast = $null }
+  $bodyText = $null
+  if ($ast) {
+    $fnAst = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $mk.Name }, $true) | Select-Object -First 1
+    if ($fnAst) { $bodyText = $ocText.Substring($fnAst.Extent.StartOffset, $fnAst.Extent.EndOffset - $fnAst.Extent.StartOffset) }
+  }
+  if (-not $bodyText) { throw "无法用 AST 提取函数 $($mk.Name)" }
+  Invoke-Expression $bodyText
   if (-not (Get-Command $mk.Name -ErrorAction SilentlyContinue)) { throw "函数 $($mk.Name) 未能加载" }
 }
 Say "公用函数已加载：$($fnNames -join ', ')"
