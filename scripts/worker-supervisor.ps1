@@ -13,6 +13,33 @@ $env:CENTER_URL = [string]$cfg.centerUrl; $env:AGENT_TOKEN = [string]$cfg.agentT
 $isImage = [bool]([string]$cfg.model -match '^qwen-image-')
 $logDir = Join-Path $out 'logs'; New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 function Log([string]$m) { Add-Content -LiteralPath (Join-Path $logDir 'worker-supervisor.log') -Value ("{0} {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m) -Encoding UTF8 }
+// ===== combo 模式（聊天 LLM + 生图 同机顺序切换）：由 worker-combo.ps1 生成 cfg.mode='combo' =====
+if ([string]$cfg.mode -eq 'combo') {
+  $combo = Join-Path $Root 'combo-agent.mjs'
+  if (-not (Test-Path -LiteralPath $combo)) { Log 'combo-agent.mjs missing'; exit 3 }
+  $env:OLLAMA_MODELS = if ($cfg.ollamaModels) { [string]$cfg.ollamaModels } else { Join-Path $out 'ollama-models' }
+  $env:OLLAMA_HOST = '127.0.0.1:11434'; $env:OLLAMA_KEEP_ALIVE = '5m'; $env:OLLAMA_FLASH_ATTENTION = '1'; $env:OLLAMA_NUM_PARALLEL = '1'
+  $env:OLLAMA_MAX_LOADED_MODELS = '1'; $env:OLLAMA_KV_CACHE_TYPE = 'q8_0'; $env:OLLAMA_LOAD_TIMEOUT = '30m'
+  $env:OLLAMA_URL = 'http://127.0.0.1:11434'
+  $env:IMAGE_MODEL = [string]$cfg.imageModel; $env:IMAGE_DIR = $out; $env:IMAGE_MAX_VRAM = if ($cfg.imageMaxVram) { [string]$cfg.imageMaxVram } else { '11' }
+  $env:LLM_MODEL = [string]$cfg.llmModel; $env:IMAGE_SERVER_URL = 'http://127.0.0.1:17860'
+  $env:COMBO_MODELS = ([string]$cfg.llmModel) + ',' + ([string]$cfg.imageModel)
+  $ollamaCombo = Join-Path $env:LOCALAPPDATA 'Programs\Ollama\ollama.exe'
+  if (-not (Test-Path -LiteralPath $ollamaCombo)) { $ollamaCombo = 'C:\Program Files\Ollama\ollama.exe' }
+  Log "combo supervisor start llm=$($cfg.llmModel) image=$($cfg.imageModel) dir=$out"
+  while ($true) {
+    try {
+      $upCombo = $false
+      try { $tc2 = New-Object Net.Sockets.TcpClient; $upCombo = $tc2.ConnectAsync('127.0.0.1', 11434).Wait(500) -and $tc2.Connected; $tc2.Dispose() } catch { $upCombo = $false }
+      if (-not $upCombo -and (Test-Path -LiteralPath $ollamaCombo)) {
+        Start-Process -FilePath $ollamaCombo -ArgumentList 'serve' -WindowStyle Hidden | Out-Null
+        Start-Sleep -Seconds 4
+      }
+      & $node $combo "--llm-model=$($cfg.llmModel)" "--image-model=$($cfg.imageModel)" "--image-dir=$out" "--image-max-vram=$($env:IMAGE_MAX_VRAM)" "--models=$($env:COMBO_MODELS)" "--center=$($cfg.centerUrl)" "--token=$($cfg.agentToken)" "--name=$($cfg.nodeName)" "--ollama=http://127.0.0.1:11434" *>> (Join-Path $logDir 'combo-agent.log')
+    } catch { Log "combo agent exception: $($_.Exception.Message)" }
+    Start-Sleep -Seconds 3
+  }
+}
 
 if ($isImage) {
   $env:IMAGE_MODEL = [string]$cfg.model; $env:IMAGE_DIR = $out; $env:IMAGE_MAX_VRAM = '10'
