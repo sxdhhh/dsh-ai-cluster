@@ -118,7 +118,7 @@ function Get-FileParallel($File) {
   }
   $destDir = Split-Path -Parent $dest
   New-Item -ItemType Directory -Force -Path $destDir | Out-Null
-  if (Test-Path -LiteralPath $dest) { Remove-Item -Force -LiteralPath $dest }
+  if (Test-Path -LiteralPath $dest) { for ($try0 = 0; $try0 -lt 20; $try0++) { try { Remove-Item -Force -LiteralPath $dest -ErrorAction Stop; break } catch { Start-Sleep -Milliseconds 300 } } }
   $partCount = [int][Math]::Max(1, [Math]::Min($Threads, [Math]::Ceiling($size / 8MB)))
   $workDir = Join-Path (Join-Path $OutputDir '.parts') ($sha.Substring(0,16))
   New-Item -ItemType Directory -Force -Path $workDir | Out-Null
@@ -133,7 +133,7 @@ function Get-FileParallel($File) {
     if ((Test-Path -LiteralPath $part) -and ((Get-Item -LiteralPath $part).Length -eq $len)) {
       $already += $len
     } else {
-      if (Test-Path -LiteralPath $part) { Remove-Item -Force -LiteralPath $part }
+      if (Test-Path -LiteralPath $part) { for ($try = 0; $try -lt 30; $try++) { try { Remove-Item -Force -LiteralPath $part -ErrorAction Stop; break } catch { Start-Sleep -Milliseconds 300 } } }
       [void]$tasks.Add([pscustomobject]@{ Index=$i; Start=$start; End=($start+$len-1); Len=$len; Path=$part; Attempt=0; Proc=$null; Err='' })
     }
     $start += $len
@@ -164,13 +164,14 @@ function Get-FileParallel($File) {
     for ($k=$running.Count-1; $k -ge 0; $k--) {
       $t = $running[$k]
       if (-not $t.Proc.HasExited) { continue }
+      try { [void]$t.Proc.WaitForExit(15000) } catch {}
       $ok = (Test-Path -LiteralPath $t.Path) -and ((Get-Item -LiteralPath $t.Path).Length -eq $t.Len)
       $running.RemoveAt($k)
       if ($ok) { continue }
       $t.Attempt++
       $why = ''
       if (Test-Path -LiteralPath $t.Err) { try { $why = ((Get-Content -Raw -LiteralPath $t.Err) -replace '\s+',' ').Trim() } catch {} }
-      if (Test-Path -LiteralPath $t.Path) { Remove-Item -Force -LiteralPath $t.Path -ErrorAction SilentlyContinue }
+      if (Test-Path -LiteralPath $t.Path) { for ($try2 = 0; $try2 -lt 30; $try2++) { try { Remove-Item -Force -LiteralPath $t.Path -ErrorAction Stop; break } catch { Start-Sleep -Milliseconds 300 } } }
       if ($t.Attempt -le 4) {
         Write-Line ("  分片 {0} 重试 {1}/4：{2}" -f $t.Index,$t.Attempt,$why.Substring(0,[Math]::Min(110,$why.Length))) 'Yellow'
         $tasks.Add($t)
