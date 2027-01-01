@@ -25,7 +25,7 @@ const TOKEN = arg('token', process.env.AGENT_TOKEN || '');
 const NAME = arg('name', process.env.NODE_NAME || process.env.COMPUTERNAME || 'gpu-node');
 const OLLAMA = arg('ollama', process.env.OLLAMA_URL || 'http://127.0.0.1:11434').replace(/\/+$/, '');
 const LLM_MODEL = arg('llm-model', process.env.LLM_MODEL || 'qwen3.5-9b-heretic');
-const LLM_NUM_CTX = parseInt(arg('num-ctx', process.env.NUM_CTX || '65536'), 10) || 65536;
+const LLM_NUM_CTX = parseInt(arg('num-ctx', process.env.NUM_CTX || '32768'), 10) || 32768;
 const IMAGE_MODEL = arg('image-model', process.env.IMAGE_MODEL || 'qwen-image-2.1-turbo-uncensored');
 const IMAGE_DIR = arg('image-dir', process.env.IMAGE_DIR || 'C:\\dsh-cluster');
 const IMAGE_SERVER = arg('image-server', process.env.IMAGE_SERVER_URL || 'http://127.0.0.1:17860').replace(/\/+$/, '');
@@ -221,7 +221,15 @@ async function runLlmJob(job) {
     await switchToLLM();
     const headers = { 'content-type': (job.headers && job.headers['content-type']) || 'application/json' };
     const init = { method: job.method || 'POST', headers };
-    if (job.body) init.body = Buffer.from(job.body, 'base64');
+    if (job.body) {
+      let bodyObj = null;
+      try { bodyObj = JSON.parse(Buffer.from(job.body, 'base64').toString('utf8')); } catch { }
+      if (bodyObj && typeof bodyObj === 'object') {
+        if (!bodyObj.options || typeof bodyObj.options !== 'object') bodyObj.options = {};
+        if (bodyObj.options.num_ctx == null) bodyObj.options.num_ctx = LLM_NUM_CTX;
+        init.body = Buffer.from(JSON.stringify(bodyObj));
+      } else { init.body = Buffer.from(job.body, 'base64'); }
+    }
     return await streamUpstream(job, `${OLLAMA}/v1/${String(job.path || '').replace(/^\/+/, '')}`, init);
   } catch (e) { return { id: job.id, error: String(e.message || e) }; }
 }
