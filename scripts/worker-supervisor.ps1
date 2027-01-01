@@ -89,7 +89,7 @@ if ([string]$cfg.mode -eq 'combo') {
         Start-Process -FilePath $ollamaCombo -ArgumentList 'serve' -WindowStyle Hidden | Out-Null
         Start-Sleep -Seconds 4
       }
-      & $node $combo "--llm-model=$($cfg.llmModel)" "--image-model=$($cfg.imageModel)" "--image-dir=$out" "--image-max-vram=$($env:IMAGE_MAX_VRAM)" "--models=$($env:COMBO_MODELS)" "--center=$($cfg.centerUrl)" "--token=$($cfg.agentToken)" "--name=$($cfg.nodeName)" "--ollama=http://127.0.0.1:11434" "--num-ctx=32768" *>> (Join-Path $logDir 'combo-agent.log')
+      & $node $combo "--llm-model=$($cfg.llmModel)" "--image-model=$($cfg.imageModel)" "--image-dir=$out" "--image-max-vram=$($env:IMAGE_MAX_VRAM)" "--models=$($env:COMBO_MODELS)" "--center=$($cfg.centerUrl)" "--token=$($cfg.agentToken)" "--name=$($cfg.nodeName)" "--ollama=http://127.0.0.1:11434" "--num-ctx=65536" *>> (Join-Path $logDir 'combo-agent.log')
     } catch { Log "combo agent exception: $($_.Exception.Message)" }
     Start-Sleep -Seconds 3
   }
