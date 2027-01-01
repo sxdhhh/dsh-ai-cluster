@@ -39,15 +39,17 @@ if (-not $isAdmin) { throw '请用管理员运行 worker-basalt.bat' }
 $cfg = $null
 if (Test-Path -LiteralPath $ConfigFile) { try { $cfg = [IO.File]::ReadAllText($ConfigFile, [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { $cfg = $null } }
 if (-not $cfg) { $cfg = [pscustomobject]@{ centerUrl = ''; agentToken = ''; nodeName = $env:COMPUTERNAME; outputDir = $OutputDir } }
-foreach ($kv in @(@('centerUrl', $CenterUrl), @('agentToken', $AgentToken), @('nodeName', $NodeName), @('outputDir', $OutputDir))) {
-  if ($kv[1]) { $cfg | Add-Member -NotePropertyName $kv[0] -NotePropertyValue $kv[1] -Force }
-}
-$cfg | Add-Member -NotePropertyName mode -NotePropertyValue 'basalt' -Force
-$cfg | Add-Member -NotePropertyName model -NotePropertyValue $ModelAlias -Force
-$cfg | Add-Member -NotePropertyName basaltPort -NotePropertyValue $Port -Force
-$cfg | Add-Member -NotePropertyName basaltMaxContext -NotePropertyValue $MaxContext -Force
-$cfg | Add-Member -NotePropertyName basaltKv -NotePropertyValue $Kv -Force
-$cfg | Add-Member -NotePropertyName basaltPack -NotePropertyValue $Pack -Force
+# 直接赋值（PS 5.1 对已有属性用 Add-Member -Force 不会覆盖旧值，导致旧配置中的空 centerUrl 覆盖 BAT 参数）
+if ($CenterUrl) { $cfg.centerUrl = $CenterUrl }
+if ($AgentToken) { $cfg.agentToken = $AgentToken }
+if ($NodeName) { $cfg.nodeName = $NodeName }
+if ($OutputDir) { $cfg.outputDir = $OutputDir }
+$cfg.mode = 'basalt'
+$cfg.model = $ModelAlias
+$cfg.basaltPort = $Port
+$cfg.basaltMaxContext = $MaxContext
+$cfg.basaltKv = $Kv
+$cfg.basaltPack = $Pack
 if (-not $cfg.centerUrl) { throw '缺少中心地址：-CenterUrl https://ssh.sxdshh.kdns.fr' }
 if (-not $cfg.nodeName) { $cfg.nodeName = $env:COMPUTERNAME }
 if (-not $cfg.agentToken) { throw '缺少 agentToken：面板生成的 BAT 自带 -AgentToken' }
