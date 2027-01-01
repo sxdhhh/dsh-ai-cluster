@@ -186,7 +186,7 @@ async function runImageJob(job) {
   } catch (e) { return { id: job.id, error: String(e.message || e).slice(0, 500) }; }
 }
 
-/** 鐪熸祦寮忥細鎶婁笂娓?SSE 閫愬潡缁?/agent/stream 鍥炰紶涓績锛堥『搴忎繚璇侊細閾惧寲 Promise锛屼絾涓嶉樆濉炶鍙栵級 */
+/** 真流式：单连接 NDJSON 请求体边读边送中心（一次公网连接，无每 token POST 开销） */
 async function postStreamChunk(msg) {
   try {
     await fetch(`${CENTER}/agent/stream`, { method: 'POST', headers: auth, body: JSON.stringify(msg), signal: AbortSignal.timeout(30000) });
@@ -200,38 +200,44 @@ async function streamUpstream(job, url, init) {
     return { id: job.id, status: r.status, headers: { 'content-type': ct }, bodyBase64: buf.toString('base64') };
   }
   const hd = { 'content-type': ct };
-  await postStreamChunk({ id: job.id, status: r.status, headers: hd });
-  const reader = r.body.getReader();
-  let chain = Promise.resolve();
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const b64 = Buffer.from(value).toString('base64');
-      chain = chain.then(() => postStreamChunk({ id: job.id, chunk: b64 }));
+  const line = (obj) => Buffer.from(JSON.stringify(obj) + '\n');
+  const saved = [];
+  const rs = new ReadableStream({
+    async start(controller) {
+      try {
+        controller.enqueue(line({ id: job.id, status: r.status, headers: hd }));
+        const reader = r.body.getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const b = Buffer.from(value);
+          saved.push(b);
+          controller.enqueue(line({ id: job.id, chunk: b.toString('base64') }));
+        }
+        controller.enqueue(line({ id: job.id, done: true, status: r.status }));
+        controller.close();
+      } catch (e) {
+        log('stream read error:', e.message);
+        try { controller.close(); } catch {}
+      }
     }
-  } catch (e) { log('stream read error:', e.message); }
-  try { reader.releaseLock?.(); } catch (e) {}
-  await chain;
-  await postStreamChunk({ id: job.id, done: true, status: r.status });
-  return { id: job.id, status: r.status, headers: hd, bodyBase64: '' };
-}
-async function runLlmJob(job) {
+  });
   try {
-    await switchToLLM();
-    const headers = { 'content-type': (job.headers && job.headers['content-type']) || 'application/json' };
-    const init = { method: job.method || 'POST', headers };
-    if (job.body) {
-      let bodyObj = null;
-      try { bodyObj = JSON.parse(Buffer.from(job.body, 'base64').toString('utf8')); } catch { }
-      if (bodyObj && typeof bodyObj === 'object') {
-        if (!bodyObj.options || typeof bodyObj.options !== 'object') bodyObj.options = {};
-        if (bodyObj.options.num_ctx == null) bodyObj.options.num_ctx = LLM_NUM_CTX;
-        init.body = Buffer.from(JSON.stringify(bodyObj));
-      } else { init.body = Buffer.from(job.body, 'base64'); }
+    const up = await fetch(`${CENTER}/agent/stream`, {
+      method: 'POST', headers: { ...auth, 'content-type': 'application/x-ndjson' },
+      body: rs, duplex: 'half', signal: AbortSignal.timeout(600000),
+    });
+    if (!up.ok) throw new Error('stream feed HTTP ' + up.status);
+    return { id: job.id, status: r.status, headers: hd, bodyBase64: '' };
+  } catch (e) {
+    log('stream feed failed, fallback batched:', e.message);
+    for (let i = 0; i < saved.length; i += 16) {
+      const merged = Buffer.concat(saved.slice(i, i + 16)).toString('base64');
+      await postStreamChunk({ id: job.id, chunk: merged });
     }
-    return await streamUpstream(job, `${OLLAMA}/v1/${String(job.path || '').replace(/^\/+/, '')}`, init);
-  } catch (e) { return { id: job.id, error: String(e.message || e) }; }
+    await postStreamChunk({ id: job.id, done: true, status: r.status });
+    return { id: job.id, status: r.status, headers: hd, bodyBase64: '' };
+  }
 }
 async function runJob(job) {
   const isImage = job.model === IMAGE_MODEL || String(job.path || '').includes('images/');
