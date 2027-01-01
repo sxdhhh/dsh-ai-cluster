@@ -196,31 +196,20 @@ if (Test-Path -LiteralPath (Join-Path $engineRoot 'pyproject.toml')) {
   if ($uvCode -ne 0) { Say '警告：uv sync 失败，详情见 logs\uv-sync.log' }
 } else { Say '警告：引擎目录无 pyproject.toml，跳过 uv sync' }
 
-# cuBLAS 13 DLL：用 uv 建好的 .venv pip（阿里云 PyPI），复制到 basalt.exe 旁边
-$cublasDir = Join-Path $env:APPDATA 'Python\Python312\site-packages\nvidia\cu13\bin\x86_64'
-$venvPython = Join-Path $engineRoot '.venv\Scripts\python.exe'
-if (-not (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $basaltExe) 'cublas64_13.dll'))) {
-  Say '安装 cuBLAS 13 DLL（nvidia-cublas-cu13 / nvidia-cuda-nvrtc-cu13，阿里云 PyPI，约 400MB）...'
-  $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-  try {
-    if (Test-Path -LiteralPath $venvPython) {
-      $pipOut = (& $venvPython -m pip install -i https://mirrors.aliyun.com/pypi/simple/ nvidia-cublas-cu13 nvidia-cuda-nvrtc-cu13 2>&1 | Out-String)
-      $site = (& $venvPython -c "import site,os;print(os.path.join(site.getusersitepackages(),'nvidia','cu13','bin','x86_64'))" 2>$null | Select-Object -First 1)
-      if (-not $site -or -not (Test-Path -LiteralPath $site)) { $site = Join-Path $engineRoot '.venv\Lib\site-packages\nvidia\cu13\bin\x86_64' }
-    } else {
-      $pipOut = (& python -m pip install --user -i https://mirrors.aliyun.com/pypi/simple/ nvidia-cublas-cu13 nvidia-cuda-nvrtc-cu13 2>&1 | Out-String)
-      $site = Join-Path $env:APPDATA 'Python\Python312\site-packages\nvidia\cu13\bin\x86_64'
-    }
-    ($pipOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 4) | ForEach-Object { Say "  pip: $($_.Trim())" }
-    if ($site -and (Test-Path -LiteralPath $site)) {
-      $cublasDir = $site
-      foreach ($dll in @('cublas64_13.dll','cublasLt64_13.dll')) {
-        $src = Join-Path $site $dll
-        if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Split-Path -Parent $basaltExe) -Force }
-      }
-    }
-  } catch { Say "cuBLAS 安装异常：$($_.Exception.Message)" } finally { $ErrorActionPreference = $prevEap }
+# cuBLAS 13 DLL：从阿里云 8808 下载官方 redist 的 cublas64_13.dll + cublasLt64_13.dll 放到 basalt.exe 旁
+$binDir = Split-Path -Parent $basaltExe
+foreach ($dll in @('cublas64_13.dll','cublasLt64_13.dll')) {
+  $dst = Join-Path $binDir $dll
+  if (Test-Path -LiteralPath $dst) { Say "cuBLAS DLL 已存在：$dll"; continue }
+  $urlsDll = @(
+    "http://8.163.55.49:8808/frp/$dll",
+    "$CenterUrl/worker/$dll"
+  )
+  $okDll = $false
+  foreach ($u in $urlsDll) { if (Invoke-Download $u $dst 10000000) { $okDll = $true; break } }
+  if ($okDll) { Say "cuBLAS DLL 就绪：$dll ($([math]::Round((Get-Item -LiteralPath $dst).Length/1MB)) MB)" } else { Say "警告：$dll 下载失败；doctor 会提示缺 cuBLAS 13 DLL" }
 }
+$cublasDir = $binDir
 if ($cublasDir -and (Test-Path -LiteralPath $cublasDir)) { [IO.File]::WriteAllText((Join-Path $out 'cublas-path.txt'), $cublasDir, (New-Object Text.UTF8Encoding($false))) }
 New-Item -ItemType Directory -Force -Path (Join-Path $out 'logs') | Out-Null
 # 引擎自检（stderr 不再被 $ErrorActionPreference=Stop 当异常）
