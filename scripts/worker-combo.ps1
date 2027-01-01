@@ -27,7 +27,15 @@ if (-not $isAdmin) { throw '请用管理员运行 worker-combo.bat' }
 # 读取已有配置（BAT 会以参数覆盖中心地址/令牌/节点名）
 $cfg = $null
 if (Test-Path -LiteralPath $ConfigFile) { try { $cfg = [IO.File]::ReadAllText($ConfigFile, [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { $cfg = $null } }
-if (-not $cfg) { $cfg = [pscustomobject]@{ centerUrl = ''; agentToken = ''; nodeName = $env:COMPUTERNAME; outputDir = $OutputDir; mode = 'combo'; llmModel = $LlmModel; imageModel = $ImageModel } }
+if (-not $cfg) { $cfg = [pscustomobject]@{} }
+foreach ($prop in @('centerUrl','agentToken','nodeName','outputDir','mode','model','basaltPort','basaltMaxContext','basaltKv','basaltPack','llmModel','imageModel')) {
+  if (-not ($cfg.PSObject.Properties | Where-Object { $_.Name -eq $prop })) {
+    $cfg | Add-Member -NotePropertyName $prop -NotePropertyValue ''
+  }
+}
+if (-not $cfg.nodeName) { $cfg.nodeName = $env:COMPUTERNAME }
+if (-not $cfg.outputDir) { $cfg.outputDir = $OutputDir }
+
 if ($CenterUrl) { $cfg.centerUrl = $CenterUrl }
 if ($AgentToken) { $cfg.agentToken = $AgentToken }
 if ($NodeName) { $cfg.nodeName = $NodeName }
