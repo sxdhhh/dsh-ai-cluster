@@ -185,18 +185,45 @@ async function runImageJob(job) {
   } catch (e) { return { id: job.id, error: String(e.message || e).slice(0, 500) }; }
 }
 
+/** 鐪熸祦寮忥細鎶婁笂娓?SSE 閫愬潡缁?/agent/stream 鍥炰紶涓績锛堥『搴忎繚璇侊細閾惧寲 Promise锛屼絾涓嶉樆濉炶鍙栵級 */
+async function postStreamChunk(msg) {
+  try {
+    await fetch(`${CENTER}/agent/stream`, { method: 'POST', headers: auth, body: JSON.stringify(msg), signal: AbortSignal.timeout(30000) });
+  } catch (e) { log('agent-stream failed:', e.message); }
+}
+async function streamUpstream(job, url, init) {
+  const r = await fetch(url, init);
+  const ct = r.headers.get('content-type') || 'application/json; charset=utf-8';
+  if (!job.stream || !r.ok || !r.body || !ct.includes('text/event-stream')) {
+    const buf = Buffer.from(await r.arrayBuffer());
+    return { id: job.id, status: r.status, headers: { 'content-type': ct }, bodyBase64: buf.toString('base64') };
+  }
+  const hd = { 'content-type': ct };
+  await postStreamChunk({ id: job.id, status: r.status, headers: hd });
+  const reader = r.body.getReader();
+  let chain = Promise.resolve();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const b64 = Buffer.from(value).toString('base64');
+      chain = chain.then(() => postStreamChunk({ id: job.id, chunk: b64 }));
+    }
+  } catch (e) { log('stream read error:', e.message); }
+  try { reader.releaseLock?.(); } catch (e) {}
+  await chain;
+  await postStreamChunk({ id: job.id, done: true, status: r.status });
+  return { id: job.id, status: r.status, headers: hd, bodyBase64: '' };
+}
 async function runLlmJob(job) {
   try {
     await switchToLLM();
     const headers = { 'content-type': (job.headers && job.headers['content-type']) || 'application/json' };
     const init = { method: job.method || 'POST', headers };
     if (job.body) init.body = Buffer.from(job.body, 'base64');
-    const r = await fetch(`${OLLAMA}/v1/${String(job.path || '').replace(/^\/+/, '')}`, init);
-    const buf = Buffer.from(await r.arrayBuffer());
-    return { id: job.id, status: r.status, headers: { 'content-type': r.headers.get('content-type') || 'application/json; charset=utf-8' }, bodyBase64: buf.toString('base64') };
+    return await streamUpstream(job, `${OLLAMA}/v1/${String(job.path || '').replace(/^\/+/, '')}`, init);
   } catch (e) { return { id: job.id, error: String(e.message || e) }; }
 }
-
 async function runJob(job) {
   const isImage = job.model === IMAGE_MODEL || String(job.path || '').includes('images/');
   return isImage ? runImageJob(job) : runLlmJob(job);
