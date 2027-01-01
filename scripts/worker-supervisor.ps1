@@ -13,6 +13,45 @@ $env:CENTER_URL = [string]$cfg.centerUrl; $env:AGENT_TOKEN = [string]$cfg.agentT
 $isImage = [bool]([string]$cfg.model -match '^qwen-image-')
 $logDir = Join-Path $out 'logs'; New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 function Log([string]$m) { Add-Content -LiteralPath (Join-Path $logDir 'worker-supervisor.log') -Value ("{0} {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m) -Encoding UTF8 }
+# ===== basalt 模式（Qwen4-35B-A3B STQ-Basalt，RTX 40 系 Basalt-Ada 引擎）：由 worker-basalt.ps1 生成 cfg.mode='basalt' =====
+if ([string]$cfg.mode -eq 'basalt') {
+  $basaltDir = Join-Path $out 'basalt-ada'
+  $basaltExe = Get-ChildItem -LiteralPath $basaltDir -Recurse -Filter 'basalt.exe' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+  $bport = if ($cfg.basaltPort) { [int]$cfg.basaltPort } else { 8080 }
+  $bctx = if ($cfg.basaltMaxContext) { [int]$cfg.basaltMaxContext } else { 131072 }
+  $bkv = if ($cfg.basaltKv) { [string]$cfg.basaltKv } else { 'int8' }
+  $balias = if ($cfg.model) { [string]$cfg.model } else { 'qwen4-35b-a3b' }
+  $bpack = if ($cfg.basaltPack) { [string]$cfg.basaltPack } else { 'Qwen4-35B-A3B-Uncensored-STQ-3.000bpw-16GB.basalt' }
+  $packFile = Join-Path $out ('models\' + $bpack)
+  Log "basalt supervisor start pack=$packFile ctx=$bctx kv=$bkv port=$bport alias=$balias"
+  while ($true) {
+    try {
+      $upB = $false
+      try { $tcB = New-Object Net.Sockets.TcpClient; $upB = $tcB.ConnectAsync('127.0.0.1', $bport).Wait(500) -and $tcB.Connected; $tcB.Dispose() } catch { $upB = $false }
+      if (-not $upB -and $basaltExe -and (Test-Path -LiteralPath $packFile)) {
+        Log "starting basalt serve ($bpack)"
+        $cublas = Join-Path $out 'cublas-path.txt'
+        $bargs = "serve `"$packFile`" --gpu 0 --kv $bkv --max-context $bctx --max-running 1 --ple-io direct --vision dynamic --ram-reserve-mib 4096 --vram-reserve-mib 300 --port $bport --alias $balias"
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $basaltExe
+        $psi.Arguments = $bargs
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $psi.WorkingDirectory = Split-Path -Parent $basaltExe
+        $procB = [System.Diagnostics.Process]::Start($psi)
+        $null = $procB
+        Log "basalt started pid=$($procB.Id); waiting port $bport"
+        for ($wB = 0; $wB -lt 150; $wB++) { Start-Sleep -Seconds 1; try { $tcB2 = New-Object Net.Sockets.TcpClient; $okB = $tcB2.ConnectAsync('127.0.0.1', $bport).Wait(300) -and $tcB2.Connected; $tcB2.Dispose(); if ($okB) { break } } catch { } }
+        Log "basalt port $bport ready"
+      }
+      $env:OPENAI_BASE_URL = "http://127.0.0.1:$bport/v1"
+      & $node $agent "--models=$balias" "--openai-base=http://127.0.0.1:$bport/v1" *>> (Join-Path $logDir 'worker-agent.log')
+    } catch { Log "basalt supervisor exception: $($_.Exception.Message)" }
+    Start-Sleep -Seconds 3
+  }
+}
 // ===== combo 模式（聊天 LLM + 生图 同机顺序切换）：由 worker-combo.ps1 生成 cfg.mode='combo' =====
 if ([string]$cfg.mode -eq 'combo') {
   $combo = Join-Path $Root 'combo-agent.mjs'
