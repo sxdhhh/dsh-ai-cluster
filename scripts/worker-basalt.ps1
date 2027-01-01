@@ -145,29 +145,67 @@ $engineRoot = Split-Path -Parent (Split-Path -Parent $basaltExe)
 Say "Basalt-Ada 引擎：$basaltExe"
 try { $ver = (& $basaltExe --version 2>$null | Select-Object -First 1); if ($ver) { Say "版本：$ver" } } catch { }
 
-# ---------- 2) 运行依赖：uv sync + cuBLAS 13 DLL ----------
+# ---------- 2) 运行依赖：uv + uv sync + cuBLAS 13 DLL ----------
 $uv = (Get-Command uv.exe -ErrorAction SilentlyContinue).Source
 if (-not $uv) { $c = Join-Path $env:LOCALAPPDATA 'Programs\uv\uv.exe'; if (Test-Path -LiteralPath $c) { $uv = $c } }
 if (-not $uv) { $c = Join-Path $env:USERPROFILE '.local\bin\uv.exe'; if (Test-Path -LiteralPath $c) { $uv = $c } }
+if (-not $uv) { $c = Join-Path $out 'uv\uv.exe'; if (Test-Path -LiteralPath $c) { $uv = $c } }
 if (-not $uv) {
-  Say '安装 uv（winget -> 官方脚本）...'
-  try { & winget install --id astral-sh.uv -e --accept-source-agreements --accept-package-agreements --silent 2>$null | Out-Null } catch { }
-  $uv = (Get-Command uv.exe -ErrorAction SilentlyContinue).Source
-  if (-not $uv) { try { & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm https://astral.sh/uv/install.ps1 | iex" 2>$null | Out-Null } catch { } }
-  $uv = (Get-Command uv.exe -ErrorAction SilentlyContinue).Source
-  if (-not $uv) { $c = Join-Path $env:LOCALAPPDATA 'Programs\uv\uv.exe'; if (Test-Path -LiteralPath $c) { $uv = $c } }
+  Say '安装 uv（阿里云 8808 → 中心 → winget/官方脚本）...'
+  $uvZip = Join-Path $env:TEMP 'uv-x86_64-pc-windows-msvc.zip'
+  $uvUrls = @(
+    'http://8.163.55.49:8808/frp/uv-x86_64-pc-windows-msvc.zip',
+    "$CenterUrl/worker/uv-x86_64-pc-windows-msvc.zip",
+    'https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-pc-windows-msvc.zip'
+  )
+  $gotUv = $false
+  foreach ($u in $uvUrls) { if (Invoke-Download $u $uvZip 10000000) { $gotUv = $true; break } }
+  if ($gotUv) {
+    $uvDir = Join-Path $out 'uv'
+    if (Test-Path -LiteralPath $uvDir) { Remove-Item -LiteralPath $uvDir -Recurse -Force -ErrorAction SilentlyContinue }
+    New-Item -ItemType Directory -Force -Path $uvDir | Out-Null
+    if (Test-Path (Join-Path $env:SystemRoot 'System32\tar.exe')) { & (Join-Path $env:SystemRoot 'System32\tar.exe') -xf $uvZip -C $uvDir } else { Expand-Archive -LiteralPath $uvZip -DestinationPath $uvDir -Force }
+    $uv = Get-ChildItem -LiteralPath $uvDir -Recurse -Filter 'uv.exe' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+    Remove-Item $uvZip -Force -ErrorAction SilentlyContinue
+  }
+  if (-not $uv) {
+    try { & winget install --id astral-sh.uv -e --accept-source-agreements --accept-package-agreements --silent 2>$null | Out-Null } catch { }
+    $uv = (Get-Command uv.exe -ErrorAction SilentlyContinue).Source
+    if (-not $uv) { try { & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm https://astral.sh/uv/install.ps1 | iex" 2>$null | Out-Null } catch { } }
+    $uv = (Get-Command uv.exe -ErrorAction SilentlyContinue).Source
+    if (-not $uv) { $c = Join-Path $env:LOCALAPPDATA 'Programs\uv\uv.exe'; if (Test-Path -LiteralPath $c) { $uv = $c } }
+  }
 }
-if ($uv -and (Test-Path (Join-Path $engineRoot 'pyproject.toml'))) {
-  Say "uv sync（$engineRoot）..."
+if (-not $uv) { throw 'uv 安装失败（阿里云/中心/GitHub/winget 都不通），Basalt 引擎无法创建运行环境' }
+Say "uv：$uv"
+if (Test-Path (Join-Path $engineRoot 'pyproject.toml')) {
+  $env:UV_DEFAULT_INDEX = 'https://mirrors.aliyun.com/pypi/simple/'
+  $env:UV_INDEX_URL = 'https://mirrors.aliyun.com/pypi/simple/'
+  $env:UV_PYTHON_INSTALL_MIRROR = 'https://registry.npmmirror.com/-/binary/python-build-standalone/'
+  Say "uv sync（$engineRoot，索引 mirrors.aliyun.com）..."
   Push-Location $engineRoot
-  try { & $uv sync 2>&1 | Select-Object -Last 5 | ForEach-Object { Say "  uv: $_" } } catch { Say "uv sync 异常：$($_.Exception.Message)" } finally { Pop-Location }
-} else { Say '警告：无 uv 或引擎目录无 pyproject.toml，跳过 uv sync' }
+  try {
+    $uvOut = & $uv sync 2>&1 | Out-String
+    ($uvOut -split "`r?`n" | Select-Object -Last 12) | ForEach-Object { if ($_.Trim()) { Say "  uv: $($_.Trim())" } }
+    $uvCode = $LASTEXITCODE
+  } catch { $uvCode = 1; Say "uv sync 异常：$($_.Exception.Message)" } finally { Pop-Location }
+  Say "uv sync 退出码 $uvCode"
+  if ($uvCode -ne 0) { Say '警告：uv sync 失败，Basalt 引擎可能无法启动（请查看上方 uv 输出）' }
+} else { Say '警告：引擎目录无 pyproject.toml，跳过 uv sync' }
+# cuBLAS 13 DLL（Basalt 运行需要）
 $cublasDir = Join-Path $env:APPDATA 'Python\Python312\site-packages\nvidia\cu13\bin\x86_64'
 if (-not (Test-Path -LiteralPath $cublasDir)) {
-  Say '安装 cuBLAS 13 DLL（pip nvidia-cublas-cu13 nvidia-cuda-nvrtc-cu13）...'
-  try { & python -m pip install --user nvidia-cublas-cu13 nvidia-cuda-nvrtc-cu13 2>&1 | Select-Object -Last 3 | ForEach-Object { Say "  pip: $_" } } catch { Say '未找到 python，跳过 cuBLAS 安装；如启动报缺 DLL，请手动安装后再跑本脚本' }
+  Say '安装 cuBLAS 13 DLL（pip nvidia-cublas-cu13 nvidia-cuda-nvrtc-cu13，走阿里云 PyPI）...'
+  try { & python -m pip install --user -i https://mirrors.aliyun.com/pypi/simple/ nvidia-cublas-cu13 nvidia-cuda-nvrtc-cu13 2>&1 | Select-Object -Last 3 | ForEach-Object { Say "  pip: $_" } } catch { Say '未找到 python，跳过 cuBLAS 安装；如启动报缺 DLL，请手动安装后再跑本脚本' }
 }
-
+# 引擎自检（结果写入日志，便于排查启动失败）
+try {
+  $docOut = (& $basaltExe doctor 2>&1 | Out-String)
+  $docLog = Join-Path $out 'logs\basalt-doctor.log'
+  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $docLog) | Out-Null
+  [IO.File]::WriteAllText($docLog, $docOut, (New-Object Text.UTF8Encoding($false)))
+  ($docOut -split "`r?`n" | Select-Object -Last 6) | ForEach-Object { if ($_.Trim()) { Say "  doctor: $($_.Trim())" } }
+} catch { Say "basalt doctor 运行失败：$($_.Exception.Message)" }
 # ---------- 3) 无审查 STQ 权重包（26.55 GiB，断点续传 + 大小/SHA 校验） ----------
 if (-not $PackSize -or $PackSize -le 0) { $PackSize = 28512196042 }
 $modelsDir = Join-Path $out 'models'
