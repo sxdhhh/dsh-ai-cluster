@@ -127,9 +127,7 @@ function Invoke-Download([string]$Url, [string]$Dest, [long]$MinBytes = 1000000,
 
 # ---------- 1) Basalt-Ada 引擎（RTX 40 系 sm_89 内核） ----------
 $engDir = Join-Path $out 'basalt-ada'
-
 $engZip = Join-Path $env:TEMP $EngineAsset
-
 $engExpectedSize = 73382463
 $engCandidates = @(
   "http://8.163.55.49:8808/frp/$EngineAsset",
@@ -142,24 +140,29 @@ foreach ($u in $engCandidates) {
   if (Invoke-Download $u $engZip 10000000 $engExpectedSize) { $engOk = $true; break }
 }
 if (-not $engOk) { throw "Basalt-Ada 引擎下载失败（$EngineRepo $EngineTag $EngineAsset）" }
-Remove-Item -LiteralPath (Join-Path $out 'basalt-ada') -Recurse -Force -ErrorAction SilentlyContinue
+# 先停掉可能占用 basalt.exe 的守护任务与进程，否则目录删不掉、解压会写进旧目录
+try { Stop-ScheduledTask -TaskName 'dsh-worker-agent' -ErrorAction SilentlyContinue } catch { }
+Get-Process basalt -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 500
+Remove-Item -LiteralPath $engDir -Recurse -Force -ErrorAction SilentlyContinue
 Get-ChildItem -LiteralPath $out -Directory -Filter 'basalt-*-windows-x64' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $engDir) { throw "无法清理旧引擎目录 $engDir（被占用？请关闭 basalt.exe 后重试）" }
 if (Test-Path (Join-Path $env:SystemRoot 'System32\tar.exe')) { & (Join-Path $env:SystemRoot 'System32\tar.exe') -xf $engZip -C $out } else { Expand-Archive -LiteralPath $engZip -DestinationPath $out -Force }
-$basaltCheck = Get-ChildItem -LiteralPath $out -Directory -Filter 'basalt-*-windows-x64' -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $basaltCheck) { throw "引擎 zip 解压失败（$engZip 大小 $((Get-Item -LiteralPath $engZip).Length) 字节，应为 $engExpectedSize）" }
-# 官方 zip 解压出 basalt-v0.12.0-ada.3-windows-x64\，统一挪到 basalt-ada\
-$extracted = Get-ChildItem -LiteralPath $out -Directory -Filter 'basalt-*-windows-x64' -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($extracted -and $extracted.FullName -ne $engDir) {
-  if (Test-Path -LiteralPath $engDir) { Remove-Item -LiteralPath $engDir -Recurse -Force -ErrorAction SilentlyContinue }
-  Move-Item -LiteralPath $extracted.FullName -Destination $engDir -Force
+# 按 pyproject.toml 找解压出来的引擎目录（不假设目录名）
+$pyproj = Get-ChildItem -LiteralPath $out -Recurse -Filter 'pyproject.toml' -ErrorAction SilentlyContinue | Where-Object { $_.Directory.Name -like 'basalt-*-windows-x64' } | Select-Object -First 1
+if (-not $pyproj) { throw "引擎 zip 解压失败：$out 下找不到 basalt-*-windows-x64\pyproject.toml（zip 大小 $((Get-Item -LiteralPath $engZip).Length)）" }
+$srcRoot = $pyproj.Directory.FullName
+if ($srcRoot -ne $engDir) {
+  try { Move-Item -LiteralPath $srcRoot -Destination $engDir -Force -ErrorAction Stop } catch { Say "移动引擎目录失败：$($_.Exception.Message)" }
 }
+if (-not (Test-Path -LiteralPath (Join-Path $engDir 'pyproject.toml'))) { $engDir = $srcRoot; Say "改用解压目录作为引擎目录：$engDir" }
 Remove-Item $engZip -Force -ErrorAction SilentlyContinue
 $basaltExe = Get-ChildItem -LiteralPath $engDir -Recurse -Filter 'basalt.exe' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
 if (-not $basaltExe) { throw "解压后找不到 basalt.exe（$engDir）" }
-$engineRoot = Split-Path -Parent (Split-Path -Parent $basaltExe)
+$engineRoot = $engDir
 Say "Basalt-Ada 引擎：$basaltExe"
+Say "引擎根目录：$engineRoot（pyproject.toml=$([bool](Test-Path -LiteralPath (Join-Path $engineRoot 'pyproject.toml')))）"
 try { $ver = (& $basaltExe --version 2>$null | Select-Object -First 1); if ($ver) { Say "版本：$ver" } } catch { }
-
 # ---------- 2) 运行依赖：uv + uv sync + cuBLAS 13 DLL ----------
 $uv = (Get-Command uv.exe -ErrorAction SilentlyContinue).Source
 if (-not $uv) { $c = Join-Path $env:LOCALAPPDATA 'Programs\uv\uv.exe'; if (Test-Path -LiteralPath $c) { $uv = $c } }
@@ -197,7 +200,7 @@ if (Test-Path -LiteralPath (Join-Path $engineRoot 'pyproject.toml')) {
   $env:UV_DEFAULT_INDEX = 'https://mirrors.aliyun.com/pypi/simple/'
   $env:UV_INDEX_URL = 'https://mirrors.aliyun.com/pypi/simple/'
   $env:UV_PYTHON_INSTALL_MIRROR = 'https://registry.npmmirror.com/-/binary/python-build-standalone/'
-  Say "uv sync（$engineRoot，索引 mirrors.aliyun.com + npmmirror Python）..."
+  Say "uv sync（$engineRoot，pyproject=$(Test-Path -LiteralPath (Join-Path $engineRoot 'pyproject.toml'))，索引 mirrors.aliyun.com + npmmirror Python）..."
   Push-Location $engineRoot
   $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
   try {
