@@ -121,12 +121,13 @@ function Invoke-Download([string]$Url, [string]$Dest, [long]$MinBytes = 1000000)
 $engDir = Join-Path $out 'basalt-ada'
 $engZip = Join-Path $env:TEMP $EngineAsset
 $engCandidates = @(
-  "https://github.com/$EngineRepo/releases/download/$EngineTag/$EngineAsset",
-  "https://github.com/$EngineRepo/releases/download/$EngineTag/$($EngineAsset.Replace('-windows-x64.zip','-linux-x64.tar.gz'))"
+  "http://8.163.55.49:8808/frp/$EngineAsset",
+  ("$CenterUrl/worker/$EngineAsset"),
+  "https://github.com/$EngineRepo/releases/download/$EngineTag/$EngineAsset"
 )
-Say "下载 Basalt-Ada 引擎 $EngineTag（$EngineAsset）..."
+Say "下载 Basalt-Ada 引擎 $EngineTag（$EngineAsset，阿里云高速 → 中心 → GitHub）..."
 $engOk = $false
-foreach ($u in ($engCandidates | Select-Object -First 1)) {
+foreach ($u in $engCandidates) {
   if (Invoke-Download $u $engZip 10000000) { $engOk = $true; break }
 }
 if (-not $engOk) { throw "Basalt-Ada 引擎下载失败（$EngineRepo $EngineTag $EngineAsset）" }
