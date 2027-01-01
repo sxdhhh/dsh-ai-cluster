@@ -38,7 +38,15 @@ if (-not $isAdmin) { throw '请用管理员运行 worker-basalt.bat' }
 # ---------- 配置 ----------
 $cfg = $null
 if (Test-Path -LiteralPath $ConfigFile) { try { $cfg = [IO.File]::ReadAllText($ConfigFile, [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { $cfg = $null } }
-if (-not $cfg) { $cfg = [pscustomobject]@{ centerUrl = ''; agentToken = ''; nodeName = $env:COMPUTERNAME; outputDir = $OutputDir } }
+if (-not $cfg) { $cfg = [pscustomobject]@{} }
+foreach ($prop in @('centerUrl','agentToken','nodeName','outputDir','mode','model','basaltPort','basaltMaxContext','basaltKv','basaltPack','llmModel','imageModel')) {
+  if (-not ($cfg.PSObject.Properties | Where-Object { $_.Name -eq $prop })) {
+    $cfg | Add-Member -NotePropertyName $prop -NotePropertyValue ''
+  }
+}
+if (-not $cfg.nodeName) { $cfg.nodeName = $env:COMPUTERNAME }
+if (-not $cfg.outputDir) { $cfg.outputDir = $OutputDir }
+
 # 直接赋值（PS 5.1 对已有属性用 Add-Member -Force 不会覆盖旧值，导致旧配置中的空 centerUrl 覆盖 BAT 参数）
 if ($CenterUrl) { $cfg.centerUrl = $CenterUrl }
 if ($AgentToken) { $cfg.agentToken = $AgentToken }
