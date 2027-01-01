@@ -17,33 +17,47 @@ function Log([string]$m) { Add-Content -LiteralPath (Join-Path $logDir 'worker-s
 if ([string]$cfg.mode -eq 'basalt') {
   $basaltDir = Join-Path $out 'basalt-ada'
   $basaltExe = Get-ChildItem -LiteralPath $basaltDir -Recurse -Filter 'basalt.exe' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+  $basaltRoot = if ($basaltExe) { Split-Path -Parent (Split-Path -Parent $basaltExe) } else { $basaltDir }
   $bport = if ($cfg.basaltPort) { [int]$cfg.basaltPort } else { 8080 }
   $bctx = if ($cfg.basaltMaxContext) { [int]$cfg.basaltMaxContext } else { 131072 }
   $bkv = if ($cfg.basaltKv) { [string]$cfg.basaltKv } else { 'int8' }
   $balias = if ($cfg.model) { [string]$cfg.model } else { 'qwen4-35b-a3b' }
   $bpack = if ($cfg.basaltPack) { [string]$cfg.basaltPack } else { 'Qwen4-35B-A3B-Uncensored-STQ-3.000bpw-16GB.basalt' }
   $packFile = Join-Path $out ('models\' + $bpack)
-  Log "basalt supervisor start pack=$packFile ctx=$bctx kv=$bkv port=$bport alias=$balias"
+  $bOut = Join-Path $logDir 'basalt-serve.log'
+  $bErr = Join-Path $logDir 'basalt-serve.err.log'
+  Log "basalt supervisor start exe=$basaltExe root=$basaltRoot pack=$packFile ctx=$bctx kv=$bkv port=$bport alias=$balias"
   while ($true) {
     try {
       $upB = $false
       try { $tcB = New-Object Net.Sockets.TcpClient; $upB = $tcB.ConnectAsync('127.0.0.1', $bport).Wait(500) -and $tcB.Connected; $tcB.Dispose() } catch { $upB = $false }
-      if (-not $upB -and $basaltExe -and (Test-Path -LiteralPath $packFile)) {
+      if (-not $upB) {
+        if (-not $basaltExe) { Log "basalt.exe not found under $basaltDir"; Start-Sleep -Seconds 10; continue }
+        if (-not (Test-Path -LiteralPath $packFile)) { Log "basalt pack missing: $packFile"; Start-Sleep -Seconds 10; continue }
         Log "starting basalt serve ($bpack)"
-        $cublas = Join-Path $out 'cublas-path.txt'
+        # cuBLAS 13 DLL 路径（worker-basalt.ps1 写入 cublas-path.txt；再加默认 pip --user 路径）
+        $cublasExtra = @()
+        $cublasFile = Join-Path $out 'cublas-path.txt'
+        if (Test-Path -LiteralPath $cublasFile) { $c = (Get-Content -LiteralPath $cublasFile -Raw -ErrorAction SilentlyContinue); if ($c) { $cublasExtra += $c.Trim() } }
+        $cublasExtra += (Join-Path $env:APPDATA 'Python\Python312\site-packages\nvidia\cu13\bin\x86_64')
+        $env:PATH = (($cublasExtra | Where-Object { $_ }) -join ';') + ';' + $env:PATH
         $bargs = "serve `"$packFile`" --gpu 0 --kv $bkv --max-context $bctx --max-running 1 --ple-io direct --vision dynamic --ram-reserve-mib 4096 --vram-reserve-mib 300 --port $bport --alias $balias"
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $basaltExe
-        $psi.Arguments = $bargs
-        $psi.UseShellExecute = $false
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.CreateNoWindow = $true
-        $psi.WorkingDirectory = Split-Path -Parent $basaltExe
-        $procB = [System.Diagnostics.Process]::Start($psi)
-        $null = $procB
+        try {
+          $procB = Start-Process -FilePath $basaltExe -ArgumentList $bargs -WorkingDirectory $basaltRoot -RedirectStandardOutput $bOut -RedirectStandardError $bErr -WindowStyle Hidden -PassThru
+        } catch { Log "basalt start failed: $($_.Exception.Message)"; Start-Sleep -Seconds 10; continue }
         Log "basalt started pid=$($procB.Id); waiting port $bport"
-        for ($wB = 0; $wB -lt 150; $wB++) { Start-Sleep -Seconds 1; try { $tcB2 = New-Object Net.Sockets.TcpClient; $okB = $tcB2.ConnectAsync('127.0.0.1', $bport).Wait(300) -and $tcB2.Connected; $tcB2.Dispose(); if ($okB) { break } } catch { } }
+        $ready = $false
+        for ($wB = 0; $wB -lt 150; $wB++) {
+          Start-Sleep -Seconds 1
+          if ($procB.HasExited) { Log "basalt exited early code=$($procB.ExitCode)"; break }
+          try { $tcB2 = New-Object Net.Sockets.TcpClient; $okB = $tcB2.ConnectAsync('127.0.0.1', $bport).Wait(300) -and $tcB2.Connected; $tcB2.Dispose(); if ($okB) { $ready = $true; break } } catch { }
+        }
+        if (-not $ready) {
+          if (-not $procB.HasExited) { try { $procB.Kill() } catch { } }
+          Log "basalt port $bport not ready; tail err: $((Get-Content -LiteralPath $bErr -Tail 6 -ErrorAction SilentlyContinue) -join ' | ')"
+          Start-Sleep -Seconds 10
+          continue
+        }
         Log "basalt port $bport ready"
       }
       $env:OPENAI_BASE_URL = "http://127.0.0.1:$bport/v1"
@@ -52,12 +66,13 @@ if ([string]$cfg.mode -eq 'basalt') {
     Start-Sleep -Seconds 3
   }
 }
-// ===== combo 模式（聊天 LLM + 生图 同机顺序切换）：由 worker-combo.ps1 生成 cfg.mode='combo' =====
+
+# ===== combo 模式（聊天 LLM + 生图 同机顺序切换）：由 worker-combo.ps1 生成 cfg.mode='combo' =====
 if ([string]$cfg.mode -eq 'combo') {
   $combo = Join-Path $Root 'combo-agent.mjs'
   if (-not (Test-Path -LiteralPath $combo)) { Log 'combo-agent.mjs missing'; exit 3 }
   $env:OLLAMA_MODELS = if ($cfg.ollamaModels) { [string]$cfg.ollamaModels } else { Join-Path $out 'ollama-models' }
-  $env:OLLAMA_HOST = '127.0.0.1:11434'; $env:OLLAMA_KEEP_ALIVE = '5m'; $env:OLLAMA_FLASH_ATTENTION = '1'; $env:OLLAMA_NUM_PARALLEL = '1'
+  $env:OLLAMA_HOST = '127.0.0.1:11434'; $env:OLLAMA_KEEP_ALIVE = '-1'; $env:OLLAMA_FLASH_ATTENTION = '1'; $env:OLLAMA_NUM_PARALLEL = '1'
   $env:OLLAMA_MAX_LOADED_MODELS = '1'; $env:OLLAMA_KV_CACHE_TYPE = 'q8_0'; $env:OLLAMA_LOAD_TIMEOUT = '30m'
   $env:OLLAMA_URL = 'http://127.0.0.1:11434'
   $env:IMAGE_MODEL = [string]$cfg.imageModel; $env:IMAGE_DIR = $out; $env:IMAGE_MAX_VRAM = if ($cfg.imageMaxVram) { [string]$cfg.imageMaxVram } else { '11' }
