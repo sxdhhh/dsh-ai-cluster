@@ -178,34 +178,58 @@ if (-not $uv) {
 }
 if (-not $uv) { throw 'uv 安装失败（阿里云/中心/GitHub/winget 都不通），Basalt 引擎无法创建运行环境' }
 Say "uv：$uv"
-if (Test-Path (Join-Path $engineRoot 'pyproject.toml')) {
+if (Test-Path -LiteralPath (Join-Path $engineRoot 'pyproject.toml')) {
   $env:UV_DEFAULT_INDEX = 'https://mirrors.aliyun.com/pypi/simple/'
   $env:UV_INDEX_URL = 'https://mirrors.aliyun.com/pypi/simple/'
   $env:UV_PYTHON_INSTALL_MIRROR = 'https://registry.npmmirror.com/-/binary/python-build-standalone/'
-  Say "uv sync（$engineRoot，索引 mirrors.aliyun.com）..."
+  Say "uv sync（$engineRoot，索引 mirrors.aliyun.com + npmmirror Python）..."
   Push-Location $engineRoot
+  $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
   try {
-    $uvOut = & $uv sync 2>&1 | Out-String
-    ($uvOut -split "`r?`n" | Select-Object -Last 12) | ForEach-Object { if ($_.Trim()) { Say "  uv: $($_.Trim())" } }
+    $uvOut = (& $uv sync 2>&1 | Out-String)
     $uvCode = $LASTEXITCODE
-  } catch { $uvCode = 1; Say "uv sync 异常：$($_.Exception.Message)" } finally { Pop-Location }
+    New-Item -ItemType Directory -Force -Path (Join-Path $out 'logs') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $out 'logs\uv-sync.log'), $uvOut, (New-Object Text.UTF8Encoding($false)))
+    ($uvOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 10) | ForEach-Object { Say "  uv: $($_.Trim())" }
+  } catch { $uvCode = 1; Say "uv sync 异常：$($_.Exception.Message)" } finally { $ErrorActionPreference = $prevEap; Pop-Location }
   Say "uv sync 退出码 $uvCode"
-  if ($uvCode -ne 0) { Say '警告：uv sync 失败，Basalt 引擎可能无法启动（请查看上方 uv 输出）' }
+  if ($uvCode -ne 0) { Say '警告：uv sync 失败，详情见 logs\uv-sync.log' }
 } else { Say '警告：引擎目录无 pyproject.toml，跳过 uv sync' }
-# cuBLAS 13 DLL（Basalt 运行需要）
+
+# cuBLAS 13 DLL：用 uv 建好的 .venv pip（阿里云 PyPI），复制到 basalt.exe 旁边
 $cublasDir = Join-Path $env:APPDATA 'Python\Python312\site-packages\nvidia\cu13\bin\x86_64'
-if (-not (Test-Path -LiteralPath $cublasDir)) {
-  Say '安装 cuBLAS 13 DLL（pip nvidia-cublas-cu13 nvidia-cuda-nvrtc-cu13，走阿里云 PyPI）...'
-  try { & python -m pip install --user -i https://mirrors.aliyun.com/pypi/simple/ nvidia-cublas-cu13 nvidia-cuda-nvrtc-cu13 2>&1 | Select-Object -Last 3 | ForEach-Object { Say "  pip: $_" } } catch { Say '未找到 python，跳过 cuBLAS 安装；如启动报缺 DLL，请手动安装后再跑本脚本' }
+$venvPython = Join-Path $engineRoot '.venv\Scripts\python.exe'
+if (-not (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $basaltExe) 'cublas64_13.dll'))) {
+  Say '安装 cuBLAS 13 DLL（nvidia-cublas-cu13 / nvidia-cuda-nvrtc-cu13，阿里云 PyPI，约 400MB）...'
+  $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+  try {
+    if (Test-Path -LiteralPath $venvPython) {
+      $pipOut = (& $venvPython -m pip install -i https://mirrors.aliyun.com/pypi/simple/ nvidia-cublas-cu13 nvidia-cuda-nvrtc-cu13 2>&1 | Out-String)
+      $site = (& $venvPython -c "import site,os;print(os.path.join(site.getusersitepackages(),'nvidia','cu13','bin','x86_64'))" 2>$null | Select-Object -First 1)
+      if (-not $site -or -not (Test-Path -LiteralPath $site)) { $site = Join-Path $engineRoot '.venv\Lib\site-packages\nvidia\cu13\bin\x86_64' }
+    } else {
+      $pipOut = (& python -m pip install --user -i https://mirrors.aliyun.com/pypi/simple/ nvidia-cublas-cu13 nvidia-cuda-nvrtc-cu13 2>&1 | Out-String)
+      $site = Join-Path $env:APPDATA 'Python\Python312\site-packages\nvidia\cu13\bin\x86_64'
+    }
+    ($pipOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 4) | ForEach-Object { Say "  pip: $($_.Trim())" }
+    if ($site -and (Test-Path -LiteralPath $site)) {
+      $cublasDir = $site
+      foreach ($dll in @('cublas64_13.dll','cublasLt64_13.dll')) {
+        $src = Join-Path $site $dll
+        if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Split-Path -Parent $basaltExe) -Force }
+      }
+    }
+  } catch { Say "cuBLAS 安装异常：$($_.Exception.Message)" } finally { $ErrorActionPreference = $prevEap }
 }
-# 引擎自检（结果写入日志，便于排查启动失败）
+if ($cublasDir -and (Test-Path -LiteralPath $cublasDir)) { [IO.File]::WriteAllText((Join-Path $out 'cublas-path.txt'), $cublasDir, (New-Object Text.UTF8Encoding($false))) }
+New-Item -ItemType Directory -Force -Path (Join-Path $out 'logs') | Out-Null
+# 引擎自检（stderr 不再被 $ErrorActionPreference=Stop 当异常）
+$prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
 try {
   $docOut = (& $basaltExe doctor 2>&1 | Out-String)
-  $docLog = Join-Path $out 'logs\basalt-doctor.log'
-  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $docLog) | Out-Null
-  [IO.File]::WriteAllText($docLog, $docOut, (New-Object Text.UTF8Encoding($false)))
-  ($docOut -split "`r?`n" | Select-Object -Last 6) | ForEach-Object { if ($_.Trim()) { Say "  doctor: $($_.Trim())" } }
-} catch { Say "basalt doctor 运行失败：$($_.Exception.Message)" }
+  [IO.File]::WriteAllText((Join-Path $out 'logs\basalt-doctor.log'), $docOut, (New-Object Text.UTF8Encoding($false)))
+  ($docOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 12) | ForEach-Object { Say "  doctor: $($_.Trim())" }
+} catch { Say "basalt doctor 运行失败：$($_.Exception.Message)" } finally { $ErrorActionPreference = $prevEap }
 # ---------- 3) 无审查 STQ 权重包（26.55 GiB，断点续传 + 大小/SHA 校验） ----------
 if (-not $PackSize -or $PackSize -le 0) { $PackSize = 28512196042 }
 $modelsDir = Join-Path $out 'models'
@@ -267,7 +291,7 @@ echo [%date% %time%] basalt exited code=%ERRORLEVEL% >> "%~dp0basalt-serve.log"
 '@
 $launcherText = $launcherText.Replace('__ENGINE__', $engineRoot).Replace('__PACK__', $packPath).Replace('__KV__', $Kv).Replace('__CTX__', [string]$MaxContext).Replace('__PORT__', [string]$Port).Replace('__ALIAS__', $ModelAlias).Replace('__DRAFTER__', $(if ($drafter) { '--drafter ' + $drafter } else { '' }))
 [IO.File]::WriteAllText($launcher, ($launcherText -replace "`r`n", "`n" -replace "`n", "`r`n"), (New-Object Text.UTF8Encoding($false)))
-if (Test-Path -LiteralPath $cublasDir) { [IO.File]::WriteAllText((Join-Path $out 'cublas-path.txt'), $cublasDir, (New-Object Text.UTF8Encoding($false))) }
+
 Say "启动器：$launcher"
 $basaltConfig = [ordered]@{
   engine = 'Basalt-Ada'; engineRepo = $EngineRepo; engineTag = $EngineTag
