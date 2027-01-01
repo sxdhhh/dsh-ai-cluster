@@ -1,0 +1,244 @@
+﻿#requires -Version 5.1
+<#
+DSH AI Cluster · Basalt-Ada 节点部署（RTX 40 系 / Ada sm_89 原生，Qwen4-35B-A3B Uncensored STQ 3.000bpw-16GB）
+- 引擎：Basalt-Ada（KurrynDev13/Basalt-Ada，fork 自 Basalt，提供 sm_89 RTX 40xx CUDA 内核；官方 Basalt 只支持 Blackwell/RTX 50）
+- 权重包：svpak/Qwen4-35B-A3B-Uncensored-STQ-12GB-16GB-Basalt 的 16GB 档
+          Qwen4-35B-A3B-Uncensored-STQ-3.000bpw-16GB.basalt（26.55 GiB，无审查 base=benthecarman/Qwen4-35B-A3B-uncensored）
+- 启动参数取自 svpak 模型卡 16GB 档示例（--kv int8 --ple-io direct --vision dynamic --ram-reserve-mib 4096 --vram-reserve-mib 300）
+- 产物：C:\dsh-cluster\basalt-ada\（引擎）、C:\dsh-cluster\models\（权重包）、serve-basalt.cmd（启动器）、basalt-config.json
+- 运行期由 worker-supervisor.ps1 的 basalt 分支守护，worker-agent 以 --models qwen4-35b-a3b 上报中心
+#>
+param(
+  [string]$CenterUrl = '',
+  [string]$AgentToken = '',
+  [string]$NodeName = '',
+  [string]$OutputDir = '',
+  [string]$ConfigFile = '',
+  [string]$Pack = 'Qwen4-35B-A3B-Uncensored-STQ-3.000bpw-16GB.basalt',
+  [string]$PackRepo = 'svpak/Qwen4-35B-A3B-Uncensored-STQ-12GB-16GB-Basalt',
+  [long]$PackSize = 28512196042,
+  [string]$PackSha = '62982666a231163aa939e506be84ed9ab99388f370890ea9cf5877cf489d4482',
+  [string]$ModelAlias = 'qwen4-35b-a3b',
+  [string]$EngineRepo = 'KurrynDev13/Basalt-Ada',
+  [string]$EngineTag = 'v0.12.0-ada.3',
+  [string]$EngineAsset = 'basalt-v0.12.0-ada.3-windows-x64.zip',
+  [int]$Port = 8080,
+  [int]$MaxContext = 131072,
+  [string]$Kv = 'int8',
+  [switch]$AllowNonAda
+)
+$ErrorActionPreference = 'Stop'
+$Root = Split-Path -Parent $PSScriptRoot
+if (-not $ConfigFile) { $ConfigFile = Join-Path $Root 'worker-config.json' }
+if (-not $OutputDir) { $OutputDir = 'C:\dsh-cluster' }
+function Say([string]$m) { Write-Host ("[{0}] {1}" -f (Get-Date -Format HH:mm:ss), $m) -ForegroundColor Cyan }
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) { throw '请用管理员运行 worker-basalt.bat' }
+
+# ---------- 配置 ----------
+$cfg = $null
+if (Test-Path -LiteralPath $ConfigFile) { try { $cfg = [IO.File]::ReadAllText($ConfigFile, [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { $cfg = $null } }
+if (-not $cfg) { $cfg = [pscustomobject]@{ centerUrl = ''; agentToken = ''; nodeName = $env:COMPUTERNAME; outputDir = $OutputDir } }
+foreach ($kv in @(@('centerUrl', $CenterUrl), @('agentToken', $AgentToken), @('nodeName', $NodeName), @('outputDir', $OutputDir))) {
+  if ($kv[1]) { $cfg | Add-Member -NotePropertyName $kv[0] -NotePropertyValue $kv[1] -Force }
+}
+$cfg | Add-Member -NotePropertyName mode -NotePropertyValue 'basalt' -Force
+$cfg | Add-Member -NotePropertyName model -NotePropertyValue $ModelAlias -Force
+$cfg | Add-Member -NotePropertyName basaltPort -NotePropertyValue $Port -Force
+$cfg | Add-Member -NotePropertyName basaltMaxContext -NotePropertyValue $MaxContext -Force
+$cfg | Add-Member -NotePropertyName basaltKv -NotePropertyValue $Kv -Force
+$cfg | Add-Member -NotePropertyName basaltPack -NotePropertyValue $Pack -Force
+if (-not $cfg.centerUrl) { throw '缺少中心地址：-CenterUrl https://ssh.sxdshh.kdns.fr' }
+if (-not $cfg.nodeName) { $cfg.nodeName = $env:COMPUTERNAME }
+if (-not $cfg.agentToken) { throw '缺少 agentToken：面板生成的 BAT 自带 -AgentToken' }
+$out = [string]$cfg.outputDir; if (-not $out) { $out = $OutputDir }
+$cfg | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $ConfigFile -Encoding UTF8
+try {
+  $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+  & icacls.exe $ConfigFile /inheritance:r /grant:r "*${sid}:F" '*S-1-5-18:F' '*S-1-5-32-544:F' /Q | Out-Null
+} catch { }
+Say "Basalt-Ada 部署：中心 $($cfg.centerUrl)，节点 $($cfg.nodeName)，模型 alias=$ModelAlias，包 $Pack，输出 $out"
+
+# ---------- 公用函数（AST 精确取 worker-oneclick.ps1 的函数体） ----------
+$oneclick = Join-Path $PSScriptRoot 'worker-oneclick.ps1'
+$ocText = [IO.File]::ReadAllText($oneclick, [Text.Encoding]::UTF8)
+$fnNames = 'Find-Proxy', 'Find-Node', 'Install-NodePortable'
+$ast = $null; $astErr = $null
+try { $ast = [System.Management.Automation.Language.Parser]::ParseInput($ocText, [ref]$null, [ref]$astErr) } catch { $ast = $null }
+foreach ($name2 in $fnNames) {
+  if (-not $ast) { throw '无法解析 worker-oneclick.ps1' }
+  $fnAst = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name2 }, $true) | Select-Object -First 1
+  if (-not $fnAst) { throw "worker-oneclick.ps1 缺少函数 $name2" }
+  Invoke-Expression $ocText.Substring($fnAst.Extent.StartOffset, $fnAst.Extent.EndOffset - $fnAst.Extent.StartOffset)
+  if (-not (Get-Command $name2 -ErrorAction SilentlyContinue)) { throw "函数 $name2 未能加载" }
+}
+Say "公用函数已加载：$($fnNames -join ', ')"
+
+# ---------- GPU 检查（需要 NVIDIA RTX 40 系 / Ada sm_89；官方 Basalt 要 Blackwell，这里用 Basalt-Ada） ----------
+$gpuName = ''
+try { $gpuName = (& nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>$null | Select-Object -First 1) } catch { $gpuName = '' }
+if ($gpuName) { Say "GPU：$gpuName" } else { Say '未检测到 nvidia-smi（没有 NVIDIA 显卡或驱动未装）' }
+if (-not $AllowNonAda) {
+  if (-not $gpuName) { throw '没检测到 NVIDIA GPU（Basalt-Ada 需要 RTX 40 系 Ada 显卡）' }
+  if ($gpuName -match 'RTX 30|RTX 20|GTX|RTX A|Tesla|Quadro') { throw "Basalt-Ada 只支持 RTX 40 系（Ada sm_89），检测到：$gpuName。RTX 30 系请用 Basalt-Ampere，RTX 50 系请用官方 Basalt。" }
+}
+$freeGB = 0.0
+try { $sys = Get-CimInstance Win32_OperatingSystem; $freeGB = [math]::Round($sys.FreePhysicalMemory / 1MB, 1) } catch { }
+Say "系统可用内存：$freeGB GB（16GB 档包建议 ≥ 32GB 总内存，运行时 --ram-reserve-mib 4096）"
+
+# ---------- Node ----------
+$node = Find-Node
+if (-not $node) { Say '安装 Node.js LTS（npmmirror zip → C:\Program Files\nodejs）...'; Install-NodePortable; $node = Find-Node }
+if (-not $node) { throw 'Node.js 安装后仍找不到 node.exe' }
+Say "Node：$node"
+$env:AGENT_NODE = $node
+
+# ---------- 下载工具（curl 带 --ssl-no-revoke；有本机代理就走代理） ----------
+$proxy = $null
+try { $proxy = Find-Proxy } catch { $proxy = $null }
+if ($proxy) { Say "检测到本机代理：$proxy（下载走代理）" } else { Say '未检测到本机代理：直连下载' }
+function Invoke-Download([string]$Url, [string]$Dest, [long]$MinBytes = 1000000) {
+  if (Test-Path -LiteralPath $Dest) { $len = (Get-Item -LiteralPath $Dest).Length; if ($len -ge $MinBytes) { Say "已存在：$Dest（$([math]::Round($len/1MB)) MB），跳过" ; return $true } }
+  $ua = @('--ssl-no-revoke', '-fLsS', '-L', '--connect-timeout', '20', '-m', '7200', '-o', $Dest)
+  if ($proxy) { $ua = @('-x', $proxy) + $ua }
+  $ua += $Url
+  $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+  try { & curl.exe @ua 2>$null } catch { } finally { $ErrorActionPreference = $prevEap }
+  return ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $Dest) -and (Get-Item -LiteralPath $Dest).Length -ge $MinBytes)
+}
+
+# ---------- 1) Basalt-Ada 引擎（RTX 40 系 sm_89 内核） ----------
+$engDir = Join-Path $out 'basalt-ada'
+$engZip = Join-Path $env:TEMP $EngineAsset
+$engCandidates = @(
+  "https://github.com/$EngineRepo/releases/download/$EngineTag/$EngineAsset",
+  "https://github.com/$EngineRepo/releases/download/$EngineTag/$($EngineAsset.Replace('-windows-x64.zip','-linux-x64.tar.gz'))"
+)
+Say "下载 Basalt-Ada 引擎 $EngineTag（$EngineAsset）..."
+$engOk = $false
+foreach ($u in ($engCandidates | Select-Object -First 1)) {
+  if (Invoke-Download $u $engZip 10000000) { $engOk = $true; break }
+}
+if (-not $engOk) { throw "Basalt-Ada 引擎下载失败（$EngineRepo $EngineTag $EngineAsset）" }
+if (Test-Path (Join-Path $env:SystemRoot 'System32\tar.exe')) { & (Join-Path $env:SystemRoot 'System32\tar.exe') -xf $engZip -C $out } else { Expand-Archive -LiteralPath $engZip -DestinationPath $out -Force }
+# 官方 zip 解压出 basalt-v0.12.0-ada.3-windows-x64\，统一挪到 basalt-ada\
+$extracted = Get-ChildItem -LiteralPath $out -Directory -Filter 'basalt-*-windows-x64' -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($extracted -and $extracted.FullName -ne $engDir) {
+  if (Test-Path -LiteralPath $engDir) { Remove-Item -LiteralPath $engDir -Recurse -Force -ErrorAction SilentlyContinue }
+  Move-Item -LiteralPath $extracted.FullName -Destination $engDir -Force
+}
+Remove-Item $engZip -Force -ErrorAction SilentlyContinue
+$basaltExe = Get-ChildItem -LiteralPath $engDir -Recurse -Filter 'basalt.exe' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+if (-not $basaltExe) { throw "解压后找不到 basalt.exe（$engDir）" }
+$engineRoot = Split-Path -Parent (Split-Path -Parent $basaltExe)
+Say "Basalt-Ada 引擎：$basaltExe"
+try { $ver = (& $basaltExe --version 2>$null | Select-Object -First 1); if ($ver) { Say "版本：$ver" } } catch { }
+
+# ---------- 2) 运行依赖：uv sync + cuBLAS 13 DLL ----------
+$uv = (Get-Command uv.exe -ErrorAction SilentlyContinue).Source
+if (-not $uv) { $c = Join-Path $env:LOCALAPPDATA 'Programs\uv\uv.exe'; if (Test-Path -LiteralPath $c) { $uv = $c } }
+if (-not $uv) { $c = Join-Path $env:USERPROFILE '.local\bin\uv.exe'; if (Test-Path -LiteralPath $c) { $uv = $c } }
+if (-not $uv) {
+  Say '安装 uv（winget -> 官方脚本）...'
+  try { & winget install --id astral-sh.uv -e --accept-source-agreements --accept-package-agreements --silent 2>$null | Out-Null } catch { }
+  $uv = (Get-Command uv.exe -ErrorAction SilentlyContinue).Source
+  if (-not $uv) { try { & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm https://astral.sh/uv/install.ps1 | iex" 2>$null | Out-Null } catch { } }
+  $uv = (Get-Command uv.exe -ErrorAction SilentlyContinue).Source
+  if (-not $uv) { $c = Join-Path $env:LOCALAPPDATA 'Programs\uv\uv.exe'; if (Test-Path -LiteralPath $c) { $uv = $c } }
+}
+if ($uv -and (Test-Path (Join-Path $engineRoot 'pyproject.toml'))) {
+  Say "uv sync（$engineRoot）..."
+  Push-Location $engineRoot
+  try { & $uv sync 2>&1 | Select-Object -Last 5 | ForEach-Object { Say "  uv: $_" } } catch { Say "uv sync 异常：$($_.Exception.Message)" } finally { Pop-Location }
+} else { Say '警告：无 uv 或引擎目录无 pyproject.toml，跳过 uv sync' }
+$cublasDir = Join-Path $env:APPDATA 'Python\Python312\site-packages\nvidia\cu13\bin\x86_64'
+if (-not (Test-Path -LiteralPath $cublasDir)) {
+  Say '安装 cuBLAS 13 DLL（pip nvidia-cublas-cu13 nvidia-cuda-nvrtc-cu13）...'
+  try { & python -m pip install --user nvidia-cublas-cu13 nvidia-cuda-nvrtc-cu13 2>&1 | Select-Object -Last 3 | ForEach-Object { Say "  pip: $_" } } catch { Say '未找到 python，跳过 cuBLAS 安装；如启动报缺 DLL，请手动安装后再跑本脚本' }
+}
+
+# ---------- 3) 无审查 STQ 权重包（26.55 GiB，断点续传 + 大小/SHA 校验） ----------
+if (-not $PackSize -or $PackSize -le 0) { $PackSize = 28512196042 }
+$modelsDir = Join-Path $out 'models'
+New-Item -ItemType Directory -Force -Path $modelsDir | Out-Null
+$packPath = Join-Path $modelsDir $Pack
+Say "下载权重包 $Pack（$([math]::Round($PackSize/1GB,2)) GB，断点续传）..."
+if (-not (Test-Path -LiteralPath $packPath) -or (Get-Item -LiteralPath $packPath).Length -ne $PackSize) {
+  $packUrls = @(
+    "https://hf-mirror.com/$PackRepo/resolve/main/$Pack",
+    "https://huggingface.co/$PackRepo/resolve/main/$Pack"
+  )
+  $okPack = $false
+  foreach ($u in $packUrls) {
+    for ($attempt = 1; $attempt -le 3 -and -not $okPack; $attempt++) {
+      $ua = @('--ssl-no-revoke', '-C', '-', '-fLsS', '-L', '--connect-timeout', '20', '-m', '10800', '--retry', '3', '--retry-delay', '3', '-o', $packPath)
+      if ($proxy) { $ua = @('-x', $proxy) + $ua }
+      $ua += $u
+      Say "  [$attempt] $u"
+      $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+      try { & curl.exe @ua 2>$null } catch { } finally { $ErrorActionPreference = $prevEap }
+      if ((Test-Path -LiteralPath $packPath) -and (Get-Item -LiteralPath $packPath).Length -eq $PackSize) { $okPack = $true; break }
+    }
+    if ($okPack) { break }
+  }
+  if (-not $okPack) { throw "权重包下载失败：$Pack" }
+}
+$gotLen = (Get-Item -LiteralPath $packPath).Length
+if ($gotLen -ne $PackSize) { throw "权重包大小不对：$gotLen vs $PackSize" }
+Say '权重包大小正确。'
+if ($PackSha) {
+  Say '校验 SHA-256（26.5 GB，约 1-2 分钟）...'
+  $gotSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $packPath).Hash.ToLowerInvariant()
+  if ($gotSha -ne $PackSha.ToLowerInvariant()) { throw "SHA-256 校验失败：期望 $PackSha，实际 $gotSha" }
+  Say 'SHA-256 校验通过。'
+}
+
+# ---------- 4) 启动器（参数来自 svpak 模型卡 16GB 档） ----------
+# --drafter dflash2：vfork 的 Basalt-Ada 若没有 dflash2 内核则回退不加（由用户设置 $DrafterFlag 控制）
+$drafter = ''
+try {
+  $helpOut = (& $basaltExe serve --help 2>$null | Out-String)
+  if ($helpOut -match 'dflash2') { $drafter = 'dflash2' }
+} catch { }
+Say ("drafter 支持检测：$(if ($drafter) { 'dflash2（已启用）' } else { '未检测到 dflash2，使用默认（不加 --drafter）' })")
+$launcher = Join-Path $out 'serve-basalt.cmd'
+$launcherText = @'
+@echo off
+setlocal
+chcp 65001 >nul
+set "ENGINE=__ENGINE__"
+set "PACK=__PACK__"
+taskkill /F /IM basalt.exe >nul 2>&1
+ping -n 3 127.0.0.1 >nul
+cd /d "%ENGINE%"
+if not exist "%PACK%" ( echo [ERROR] pack missing: "%PACK%" & exit /b 1 )
+if exist "%~dp0cublas-path.txt" for /f "usebackq delims=" %%P in ("%~dp0cublas-path.txt") do set "PATH=%%P;%PATH%"
+bin\basalt.exe serve "%PACK%" --gpu 0 --kv __KV__ --max-context __CTX__ --max-running 1 --ple-io direct --vision dynamic __DRAFTER__ --ram-reserve-mib 4096 --vram-reserve-mib 300 --port __PORT__ --alias __ALIAS__ >> "%~dp0basalt-serve.log" 2>&1
+echo [%date% %time%] basalt exited code=%ERRORLEVEL% >> "%~dp0basalt-serve.log"
+'@
+$launcherText = $launcherText.Replace('__ENGINE__', $engineRoot).Replace('__PACK__', $packPath).Replace('__KV__', $Kv).Replace('__CTX__', [string]$MaxContext).Replace('__PORT__', [string]$Port).Replace('__ALIAS__', $ModelAlias).Replace('__DRAFTER__', $(if ($drafter) { '--drafter ' + $drafter } else { '' }))
+[IO.File]::WriteAllText($launcher, ($launcherText -replace "`r`n", "`n" -replace "`n", "`r`n"), (New-Object Text.UTF8Encoding($false)))
+if (Test-Path -LiteralPath $cublasDir) { [IO.File]::WriteAllText((Join-Path $out 'cublas-path.txt'), $cublasDir, (New-Object Text.UTF8Encoding($false))) }
+Say "启动器：$launcher"
+$basaltConfig = [ordered]@{
+  engine = 'Basalt-Ada'; engineRepo = $EngineRepo; engineTag = $EngineTag
+  engineDir = $engineRoot; basaltExe = $basaltExe; pack = $packPath; packRepo = $PackRepo; packSize = $PackSize; packSha = $PackSha
+  modelAlias = $ModelAlias; port = $Port; maxContext = $MaxContext; kv = $Kv
+  pleIo = 'direct'; drafter = ''; vision = 'dynamic'; ramReserveMib = 4096; vramReserveMib = 300
+  openaiBase = "http://127.0.0.1:$Port/v1"
+} | ConvertTo-Json -Depth 4
+[IO.File]::WriteAllText((Join-Path $out 'basalt-config.json'), $basaltConfig, (New-Object Text.UTF8Encoding($false)))
+
+# ---------- 5) 计划任务：worker-supervisor（basalt 模式） ----------
+$state = Join-Path $out 'run'; New-Item -ItemType Directory -Force -Path $state | Out-Null
+$env:CENTER_URL = [string]$cfg.centerUrl; $env:AGENT_TOKEN = [string]$cfg.agentToken; $env:NODE_NAME = [string]$cfg.nodeName
+$taskName = 'dsh-worker-agent'
+$supervisor = Join-Path $Root 'scripts\worker-supervisor.ps1'
+$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ("-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"{0}`" -ConfigFile `"{1}`" -Root `"{2}`"" -f $supervisor, $ConfigFile, $Root) -WorkingDirectory $Root
+$triggers = @((New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"), (New-ScheduledTaskTrigger -AtStartup))
+$principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Highest
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $triggers -Principal $principal -Settings $settings -Force | Out-Null
+Start-ScheduledTask -TaskName $taskName
+Say "完成：Basalt-Ada 节点 [$($cfg.nodeName)] 已部署，模型 $ModelAlias（$Pack）；服务 http://127.0.0.1:$Port/v1，Agent 连接 $($cfg.centerUrl)。"
+Say '首次加载约 40-50 秒；/panel/nodes 会出现该节点（模型 qwen4-35b-a3b）。'
