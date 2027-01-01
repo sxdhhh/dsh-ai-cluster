@@ -239,6 +239,23 @@ async function streamUpstream(job, url, init) {
     return { id: job.id, status: r.status, headers: hd, bodyBase64: '' };
   }
 }
+async function runLlmJob(job) {
+  try {
+    await switchToLLM();
+    const headers = { 'content-type': (job.headers && job.headers['content-type']) || 'application/json' };
+    const init = { method: job.method || 'POST', headers };
+    if (job.body) {
+      let bodyObj = null;
+      try { bodyObj = JSON.parse(Buffer.from(job.body, 'base64').toString('utf8')); } catch { }
+      if (bodyObj && typeof bodyObj === 'object') {
+        if (!bodyObj.options || typeof bodyObj.options !== 'object') bodyObj.options = {};
+        if (bodyObj.options.num_ctx == null) bodyObj.options.num_ctx = LLM_NUM_CTX;
+        init.body = Buffer.from(JSON.stringify(bodyObj));
+      } else { init.body = Buffer.from(job.body, 'base64'); }
+    }
+    return await streamUpstream(job, `${OLLAMA}/v1/${String(job.path || '').replace(/^\/+/, '')}`, init);
+  } catch (e) { return { id: job.id, error: String(e.message || e) }; }
+}
 async function runJob(job) {
   const isImage = job.model === IMAGE_MODEL || String(job.path || '').includes('images/');
   return isImage ? runImageJob(job) : runLlmJob(job);
