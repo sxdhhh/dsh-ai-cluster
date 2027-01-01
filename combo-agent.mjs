@@ -136,7 +136,7 @@ async function switchToLLM() {
   lastSwitch = Date.now();
   // 预热目标 LLM（keep_alive 设长一点，减少首个请求冷启动；显存只有一个模型，安全）
   try {
-    await ollamaRequest('POST', '/api/chat', { model: LLM_MODEL, messages: [{ role: 'user', content: 'hi' }], stream: false, think: false, keep_alive: '5m', options: { num_predict: 1, num_ctx: 4096, num_batch: 512, num_thread: 32 } }, 300000);
+    await ollamaRequest('POST', '/api/chat', { model: LLM_MODEL, messages: [{ role: 'user', content: 'hi' }], stream: false, think: false, keep_alive: -1, options: { num_predict: 1, num_ctx: 65536, num_batch: 512, num_thread: 32 } }, 300000);
   } catch (e) { log('llm warm failed:', e.message); }
 }
 async function switchToImage() {
