@@ -20,6 +20,8 @@ const CENTER = arg('center', process.env.CENTER_URL || 'https://ssh.sxdshh.kdns.
 const TOKEN = arg('token', process.env.AGENT_TOKEN || '');
 const NAME = arg('name', process.env.NODE_NAME || process.env.COMPUTERNAME || 'gpu-node');
 const OLLAMA = arg('ollama', process.env.OLLAMA_URL || 'http://127.0.0.1:11434').replace(/\/+$/, '');
+// OpenAI-compatible upstream override (Ollama /v1 or Basalt /v1): --openai-base=http://127.0.0.1:8080/v1
+const OPENAI_BASE = arg('openai-base', process.env.OPENAI_BASE_URL || '').replace(/\/+$/, '');
 const FORCE_MODELS = arg('models', process.env.MODELS || '').split(',').map((s) => s.trim()).filter(Boolean);
 const IMAGE_MODEL = arg('image-model', process.env.IMAGE_MODEL || '');
 const IMAGE_DIR = arg('image-dir', process.env.IMAGE_DIR || 'C:\\dsh-cluster');
@@ -120,7 +122,8 @@ async function runJob(job) {
   const init = { method: job.method || 'POST', headers };
   if (job.body) init.body = Buffer.from(job.body, 'base64');
   try {
-    const r = await fetch(`${OLLAMA}/v1/${String(job.path || '').replace(/^\/+/, '')}`, init);
+    const upBase = OPENAI_BASE || `${OLLAMA}/v1`;
+    const r = await fetch(`${upBase}/${String(job.path || '').replace(/^\/+/, '')}`, init);
     const buf = Buffer.from(await r.arrayBuffer());
     return { id: job.id, status: r.status, headers: { 'content-type': r.headers.get('content-type') || 'application/json; charset=utf-8' }, bodyBase64: buf.toString('base64') };
   } catch (e) { return { id: job.id, error: String(e.message || e) }; }
