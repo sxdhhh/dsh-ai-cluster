@@ -28,13 +28,13 @@ if (-not $isAdmin) { throw '请用管理员运行 worker-combo.bat' }
 $cfg = $null
 if (Test-Path -LiteralPath $ConfigFile) { try { $cfg = [IO.File]::ReadAllText($ConfigFile, [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { $cfg = $null } }
 if (-not $cfg) { $cfg = [pscustomobject]@{ centerUrl = ''; agentToken = ''; nodeName = $env:COMPUTERNAME; outputDir = $OutputDir; mode = 'combo'; llmModel = $LlmModel; imageModel = $ImageModel } }
-if ($CenterUrl) { $cfg | Add-Member -NotePropertyName centerUrl -NotePropertyValue $CenterUrl -Force }
-if ($AgentToken) { $cfg | Add-Member -NotePropertyName agentToken -NotePropertyValue $AgentToken -Force }
-if ($NodeName) { $cfg | Add-Member -NotePropertyName nodeName -NotePropertyValue $NodeName -Force }
-if ($OutputDir) { $cfg | Add-Member -NotePropertyName outputDir -NotePropertyValue $OutputDir -Force }
-$cfg | Add-Member -NotePropertyName mode -NotePropertyValue 'combo' -Force
-if ($LlmModel) { $cfg | Add-Member -NotePropertyName llmModel -NotePropertyValue $LlmModel -Force }
-if ($ImageModel) { $cfg | Add-Member -NotePropertyName imageModel -NotePropertyValue $ImageModel -Force }
+if ($CenterUrl) { $cfg.centerUrl = $CenterUrl }
+if ($AgentToken) { $cfg.agentToken = $AgentToken }
+if ($NodeName) { $cfg.nodeName = $NodeName }
+if ($OutputDir) { $cfg.outputDir = $OutputDir }
+$cfg.mode = 'combo'
+if ($LlmModel) { $cfg.llmModel = $LlmModel }
+if ($ImageModel) { $cfg.imageModel = $ImageModel }
 if (-not $cfg.centerUrl) { throw '缺少中心地址：-CenterUrl https://ssh.sxdshh.kdns.fr 或在 worker-config.json 配置' }
 if (-not $cfg.nodeName) { $cfg.nodeName = $env:COMPUTERNAME }
 $out = [string]$cfg.outputDir; if (-not $out) { $out = $OutputDir }
