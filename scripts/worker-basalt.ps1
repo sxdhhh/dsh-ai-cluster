@@ -107,19 +107,29 @@ $env:AGENT_NODE = $node
 $proxy = $null
 try { $proxy = Find-Proxy } catch { $proxy = $null }
 if ($proxy) { Say "检测到本机代理：$proxy（下载走代理）" } else { Say '未检测到本机代理：直连下载' }
-function Invoke-Download([string]$Url, [string]$Dest, [long]$MinBytes = 1000000) {
-  if (Test-Path -LiteralPath $Dest) { $len = (Get-Item -LiteralPath $Dest).Length; if ($len -ge $MinBytes) { Say "已存在：$Dest（$([math]::Round($len/1MB)) MB），跳过" ; return $true } }
+function Invoke-Download([string]$Url, [string]$Dest, [long]$MinBytes = 1000000, [long]$ExpectedSize = 0) {
+  if (Test-Path -LiteralPath $Dest) {
+    $len = (Get-Item -LiteralPath $Dest).Length
+    if ($ExpectedSize -gt 0 -and $len -ne $ExpectedSize) { Say "已存在但大小不符：$Dest（$len ≠ $ExpectedSize），删除重下"; Remove-Item -LiteralPath $Dest -Force -ErrorAction SilentlyContinue }
+    elseif ($len -ge $MinBytes) { Say "已存在：$Dest（$([math]::Round($len/1MB)) MB），跳过"; return $true }
+    else { Remove-Item -LiteralPath $Dest -Force -ErrorAction SilentlyContinue }
+  }
   $ua = @('--ssl-no-revoke', '-fLsS', '-L', '--connect-timeout', '20', '-m', '7200', '-o', $Dest)
   if ($proxy) { $ua = @('-x', $proxy) + $ua }
   $ua += $Url
   $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
   try { & curl.exe @ua 2>$null } catch { } finally { $ErrorActionPreference = $prevEap }
-  return ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $Dest) -and (Get-Item -LiteralPath $Dest).Length -ge $MinBytes)
+  if (-not (Test-Path -LiteralPath $Dest)) { return $false }
+  $len = (Get-Item -LiteralPath $Dest).Length
+  if ($ExpectedSize -gt 0 -and $len -ne $ExpectedSize) { Say "下载大小不符：$len ≠ $ExpectedSize"; Remove-Item -LiteralPath $Dest -Force -ErrorAction SilentlyContinue; return $false }
+  return ($LASTEXITCODE -eq 0 -and $len -ge $MinBytes)
 }
 
 # ---------- 1) Basalt-Ada 引擎（RTX 40 系 sm_89 内核） ----------
 $engDir = Join-Path $out 'basalt-ada'
-$engZip = Join-Path $env:TEMP $EngineAsset
+ = ''
+$engZip = Join-Path $env:TEMP $EngineAsset
+$engExpectedSize = 73382463
 $engCandidates = @(
   "http://8.163.55.49:8808/frp/$EngineAsset",
   ("$CenterUrl/worker/$EngineAsset"),
@@ -128,10 +138,14 @@ $engCandidates = @(
 Say "下载 Basalt-Ada 引擎 $EngineTag（$EngineAsset，阿里云高速 → 中心 → GitHub）..."
 $engOk = $false
 foreach ($u in $engCandidates) {
-  if (Invoke-Download $u $engZip 10000000) { $engOk = $true; break }
+  if (Invoke-Download $u $engZip 10000000 $engExpectedSize) { $engOk = $true; break }
 }
 if (-not $engOk) { throw "Basalt-Ada 引擎下载失败（$EngineRepo $EngineTag $EngineAsset）" }
+Remove-Item -LiteralPath (Join-Path $out 'basalt-ada') -Recurse -Force -ErrorAction SilentlyContinue
+Get-ChildItem -LiteralPath $out -Directory -Filter 'basalt-*-windows-x64' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 if (Test-Path (Join-Path $env:SystemRoot 'System32\tar.exe')) { & (Join-Path $env:SystemRoot 'System32\tar.exe') -xf $engZip -C $out } else { Expand-Archive -LiteralPath $engZip -DestinationPath $out -Force }
+$basaltCheck = Get-ChildItem -LiteralPath $out -Directory -Filter 'basalt-*-windows-x64' -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $basaltCheck) { throw "引擎 zip 解压失败（$engZip 大小 $((Get-Item -LiteralPath $engZip).Length) 字节，应为 $engExpectedSize）" }
 # 官方 zip 解压出 basalt-v0.12.0-ada.3-windows-x64\，统一挪到 basalt-ada\
 $extracted = Get-ChildItem -LiteralPath $out -Directory -Filter 'basalt-*-windows-x64' -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($extracted -and $extracted.FullName -ne $engDir) {
@@ -198,16 +212,17 @@ if (Test-Path -LiteralPath (Join-Path $engineRoot 'pyproject.toml')) {
 
 # cuBLAS 13 DLL：从阿里云 8808 下载官方 redist 的 cublas64_13.dll + cublasLt64_13.dll 放到 basalt.exe 旁
 $binDir = Split-Path -Parent $basaltExe
-foreach ($dll in @('cublas64_13.dll','cublasLt64_13.dll')) {
-  $dst = Join-Path $binDir $dll
-  if (Test-Path -LiteralPath $dst) { Say "cuBLAS DLL 已存在：$dll"; continue }
+foreach ($dll in @(@('cublas64_13.dll', 51776624L), @('cublasLt64_13.dll', 478140016L))) {
+  $dllName = $dll[0]; $dllSize = $dll[1]
+  $dst = Join-Path $binDir $dllName
+  if (Test-Path -LiteralPath $dst) { Say "cuBLAS DLL 已存在：$dllName"; continue }
   $urlsDll = @(
-    "http://8.163.55.49:8808/frp/$dll",
-    "$CenterUrl/worker/$dll"
+    "http://8.163.55.49:8808/frp/$dllName",
+    "$CenterUrl/worker/$dllName"
   )
   $okDll = $false
-  foreach ($u in $urlsDll) { if (Invoke-Download $u $dst 10000000) { $okDll = $true; break } }
-  if ($okDll) { Say "cuBLAS DLL 就绪：$dll ($([math]::Round((Get-Item -LiteralPath $dst).Length/1MB)) MB)" } else { Say "警告：$dll 下载失败；doctor 会提示缺 cuBLAS 13 DLL" }
+  foreach ($u in $urlsDll) { if (Invoke-Download $u $dst 10000000 $dllSize) { $okDll = $true; break } }
+  if ($okDll) { Say "cuBLAS DLL 就绪：$dllName ($([math]::Round((Get-Item -LiteralPath $dst).Length/1MB)) MB)" } else { Say "警告：$dllName 下载失败；doctor 会提示缺 cuBLAS 13 DLL" }
 }
 $cublasDir = $binDir
 if ($cublasDir -and (Test-Path -LiteralPath $cublasDir)) { [IO.File]::WriteAllText((Join-Path $out 'cublas-path.txt'), $cublasDir, (New-Object Text.UTF8Encoding($false))) }
