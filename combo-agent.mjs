@@ -25,6 +25,7 @@ const TOKEN = arg('token', process.env.AGENT_TOKEN || '');
 const NAME = arg('name', process.env.NODE_NAME || process.env.COMPUTERNAME || 'gpu-node');
 const OLLAMA = arg('ollama', process.env.OLLAMA_URL || 'http://127.0.0.1:11434').replace(/\/+$/, '');
 const LLM_MODEL = arg('llm-model', process.env.LLM_MODEL || 'qwen3.5-9b-heretic');
+const LLM_NUM_CTX = parseInt(arg('num-ctx', process.env.NUM_CTX || '65536'), 10) || 65536;
 const IMAGE_MODEL = arg('image-model', process.env.IMAGE_MODEL || 'qwen-image-2.1-turbo-uncensored');
 const IMAGE_DIR = arg('image-dir', process.env.IMAGE_DIR || 'C:\\dsh-cluster');
 const IMAGE_SERVER = arg('image-server', process.env.IMAGE_SERVER_URL || 'http://127.0.0.1:17860').replace(/\/+$/, '');
@@ -136,7 +137,7 @@ async function switchToLLM() {
   lastSwitch = Date.now();
   // 预热目标 LLM（keep_alive 设长一点，减少首个请求冷启动；显存只有一个模型，安全）
   try {
-    await ollamaRequest('POST', '/api/chat', { model: LLM_MODEL, messages: [{ role: 'user', content: 'hi' }], stream: false, think: false, keep_alive: -1, options: { num_predict: 1, num_ctx: 65536, num_batch: 512, num_thread: 32 } }, 300000);
+    await ollamaRequest('POST', '/api/chat', { model: LLM_MODEL, messages: [{ role: 'user', content: 'hi' }], stream: false, think: false, keep_alive: -1, options: { num_predict: 1, num_ctx: LLM_NUM_CTX, num_batch: 512, num_thread: 32 } }, 300000);
   } catch (e) { log('llm warm failed:', e.message); }
 }
 async function switchToImage() {
@@ -250,4 +251,8 @@ async function loop() {
 }
 // 启动：默认未占用显存；第一次被调用时会自动切换
 log(`combo agent ready (llm=${LLM_MODEL}, image=${IMAGE_MODEL}, maxVram=${IMAGE_MAX_VRAM})`);
+// 启动即预热 LLM（常驻显存；生图请求到来时再切换卸载）
+(async () => {
+  try { await switchToLLM(); log('llm prewarm done'); } catch (e) { log('llm prewarm failed:', e.message); }
+})();
 loop();
