@@ -127,8 +127,9 @@ function Invoke-Download([string]$Url, [string]$Dest, [long]$MinBytes = 1000000,
 
 # ---------- 1) Basalt-Ada 引擎（RTX 40 系 sm_89 内核） ----------
 $engDir = Join-Path $out 'basalt-ada'
- = ''
-$engZip = Join-Path $env:TEMP $EngineAsset
+
+$engZip = Join-Path $env:TEMP $EngineAsset
+
 $engExpectedSize = 73382463
 $engCandidates = @(
   "http://8.163.55.49:8808/frp/$EngineAsset",
